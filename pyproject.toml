@@ -8,7 +8,7 @@ dependencies = [
     # [reader] pulls in lxml/cssselect/jsonpath-ng — the rule engine needs them,
     # the collection pipeline does not.
     # 阅读源规则入库与扫描接口从 1.2.5 开始提供。
-    "funread[reader,js]>=1.2.6",
+    "funread[reader,js]>=1.2.11",
     "fastapi>=0.110.0",
     "uvicorn[standard]>=0.27.0",
     "pydantic>=2.0.0",
