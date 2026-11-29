@@ -147,12 +147,22 @@ class TaskTracker:
             self._tasks[task.task_id] = task
         return task
 
-    def progress(self, task_id: str, *, done: int, failed: int, detail: str | None = None) -> None:
+    def progress(
+        self,
+        task_id: str,
+        *,
+        done: int,
+        failed: int,
+        detail: str | None = None,
+        total: int | None = None,
+    ) -> None:
         """Mid-flight update. The job stays ``running``."""
         with self._lock:
             task = self._tasks.get(task_id)
             if task is None or task.state != "running":
                 return
+            if total is not None and total > 0:
+                task.total = total
             task.done = done
             task.failed = failed
             if detail is not None:
@@ -209,6 +219,7 @@ _download_tracker = TaskTracker()
 _update_check_tracker = TaskTracker()
 #  批量测试是**管理端**动作，按 scope 和发起人分开跟踪，不和读者的下载挤同一个池子
 _source_test_tracker = TaskTracker()
+_source_collect_tracker = TaskTracker()
 _merge_task_tracker = TaskTracker()
 _publish_task_tracker = TaskTracker()
 
@@ -223,6 +234,10 @@ def get_update_check_tracker() -> TaskTracker:
 
 def get_source_test_tracker() -> TaskTracker:
     return _source_test_tracker
+
+
+def get_source_collect_tracker() -> TaskTracker:
+    return _source_collect_tracker
 
 
 def get_merge_task_tracker() -> TaskTracker:
@@ -268,6 +283,7 @@ __all__ = [
     "get_publish_task_tracker",
     "get_reader_service",
     "get_rss_service",
+    "get_source_collect_tracker",
     "get_source_test_tracker",
     "get_update_check_tracker",
     "reset_reader_services",

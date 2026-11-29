@@ -10,6 +10,7 @@ from funread_api.v1.deps import (
     get_download_tracker,
     get_merge_task_tracker,
     get_publish_task_tracker,
+    get_source_collect_tracker,
     get_source_test_tracker,
     get_update_check_tracker,
     reset_reader_services,
@@ -95,6 +96,7 @@ def _isolate_database(tmp_path, monkeypatch):
     get_download_tracker().clear()
     get_update_check_tracker().clear()
     get_source_test_tracker().clear()
+    get_source_collect_tracker().clear()
     get_merge_task_tracker().clear()
     get_publish_task_tracker().clear()
     yield
@@ -102,6 +104,7 @@ def _isolate_database(tmp_path, monkeypatch):
     get_download_tracker().clear()
     get_update_check_tracker().clear()
     get_source_test_tracker().clear()
+    get_source_collect_tracker().clear()
     get_merge_task_tracker().clear()
     get_publish_task_tracker().clear()
     #  The account engine is async and cached by URL like the others, but it
