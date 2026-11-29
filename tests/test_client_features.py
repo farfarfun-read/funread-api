@@ -306,7 +306,7 @@ def test_pool_import_and_debug(monkeypatch):
         def __init__(self) -> None:
             self.ingested: list[dict[str, Any]] = []
 
-        def ingest(self, payloads: list[dict[str, Any]]) -> None:
+        def ingest(self, payloads: list[dict[str, Any]], **_kwargs: Any) -> None:
             self.ingested.extend(payloads)
 
         def scan(self) -> dict[str, int]:
