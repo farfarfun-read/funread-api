@@ -1,14 +1,14 @@
 """Two separate auth paths, deliberately not one.
 
-**Admin (``/admin``, the collection console).** A pre-shared password plus an
-hmac-signed cookie, no user record. ``POST /sources`` fetches an arbitrary URL
+**Admin (``/admin``, the B-side collection console in ``funread-web``).** A pre-shared password plus an
+hmac-signed cookie (or an ``ADMIN`` account). ``POST /sources`` fetches an arbitrary URL
 server-side (SSRF), so it sits behind this. No password configured means wide
 open plus a startup WARN -- that keeps an existing localhost-only setup working
 instead of breaking it on upgrade.
 
-**Reader (``/web``, the reading front-end).** Real accounts in ``reader_user``,
-run by `funauth` (bcrypt hashes, invite-code registration, two roles), and a
-*different* cookie -- Starlette's signed session cookie, installed by
+**Reader (C-side multiplatform reader in ``funread-client``, including Web/Mobile/Desktop).** Real accounts in ``reader_user``,
+run by `funauth` (bcrypt hashes, invite-code registration, two roles), authenticated via
+``Authorization: Bearer <device-token>`` or Starlette's signed session cookie installed by
 ``app.py``. The shelf, reading progress and subscriptions are per-user, so
 every query is scoped by ``user_id``.
 
