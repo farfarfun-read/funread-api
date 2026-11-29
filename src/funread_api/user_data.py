@@ -175,14 +175,10 @@ def _session_factory(database_url: str | None = None):
 # ---------------------------------------------------------------------------
 
 
-def get_shelf_meta_map(
-    user_id: int, database_url: str | None = None
-) -> dict[str, ShelfBookMeta]:
+def get_shelf_meta_map(user_id: int, database_url: str | None = None) -> dict[str, ShelfBookMeta]:
     with _session_factory(database_url)() as session:
         rows = (
-            session.execute(
-                select(ShelfBookMeta).where(ShelfBookMeta.user_id == int(user_id))
-            )
+            session.execute(select(ShelfBookMeta).where(ShelfBookMeta.user_id == int(user_id)))
             .scalars()
             .all()
         )
@@ -227,9 +223,7 @@ def upsert_shelf_meta(
         return row
 
 
-def delete_shelf_meta(
-    user_id: int, book_keys: list[str], database_url: str | None = None
-) -> None:
+def delete_shelf_meta(user_id: int, book_keys: list[str], database_url: str | None = None) -> None:
     if not book_keys:
         return
     with _session_factory(database_url)() as session:

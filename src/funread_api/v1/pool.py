@@ -835,7 +835,9 @@ def debug_pool_source(
         return PoolDebugOut(url_id=payload.url_id, keyword=payload.keyword, ok=False, steps=steps)
 
     first = search_hits[0]
-    first_name = getattr(first, "name", "") or (first.get("name", "") if isinstance(first, dict) else "")
+    first_name = getattr(first, "name", "") or (
+        first.get("name", "") if isinstance(first, dict) else ""
+    )
     first_author = getattr(first, "author", "") or (
         first.get("author", "") if isinstance(first, dict) else ""
     )

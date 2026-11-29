@@ -255,8 +255,7 @@ def list_read_records(
         reverse=True,
     )
     heatmap = [
-        DailyHeatmapPoint(date=date_str, duration_ms=ms)
-        for date_str, ms in sorted(by_day.items())
+        DailyHeatmapPoint(date=date_str, duration_ms=ms) for date_str, ms in sorted(by_day.items())
     ]
     return ReadRecordsSummaryOut(
         total_ms=total_ms,
