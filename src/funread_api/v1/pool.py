@@ -76,6 +76,7 @@ class PoolSourceOut(BaseModel):
     #: `status==2` 只代表某次 GET 过站点首页，实测预测力极差。
     last_ok_at: str
     last_error: str
+    manual_locked: bool = False
     source_url: str = ""
     domain: str = ""
 
@@ -157,6 +158,7 @@ def _to_out(row: ReaderSourcePref, source_url: str = "") -> PoolSourceOut:
         last_test_ok=row.last_test_ok,
         last_ok_at=_iso(row.last_ok_at),
         last_error=row.last_error or "",
+        manual_locked=bool(getattr(row, "manual_locked", False)),
         source_url=source_url,
         domain=_domain(source_url),
     )
@@ -789,7 +791,7 @@ def import_pool_sources(
     """Import raw Legado book/rss source JSON dicts directly into the server source registry."""
     _ = actor
     service = get_reader_service() if payload.source_type == "book" else get_rss_service()
-    service.registry.ingest(payload.sources)
+    service.registry.ingest(payload.sources, origin_label="import")
     report = service.registry.scan()
     return PoolImportOut(
         imported=len(payload.sources),

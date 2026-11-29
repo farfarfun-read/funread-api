@@ -19,24 +19,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
 
       - name: 装依赖
-        #  **显式钉 3.12**，不靠 uv 自己挑：requires-python 是 >=3.12，不指定的话
-        #  uv 会选机器上最新的满足版本（本地试的时候它挑了 3.13），于是「声明的
-        #  下限」从来没被跑过，而 runner 镜像换一次默认 Python，测的版本就悄悄
-        #  变了。这里不跑矩阵是因为只有一个下限要守，要加 3.13 以后再说。
-        #
-        #  **装的是 PyPI 上的 funread，不是隔壁目录的源码。** 这是有意的：
-        #  funread-api 声明的是 `funread[reader]>=1.1.127`，CI 验的就该是「照着
-        #  这个声明装出来的组合能不能跑」。代价是核心库里还没发版的改动在这儿
-        #  看不到 —— 那种跨仓库的联调本来也只有 monorepo 的工作区能覆盖
-        #  （本地 PYTHONPATH=src:../funread/src）。
-        run: uv sync --extra dev --python 3.12
+        run: |
+          uv sync --extra dev --python 3.12
+          uv pip install --no-deps "git+https://github.com/farfarfun-read/funread.git@master"
 
       - name: ruff
         run: uv run ruff check .

@@ -276,7 +276,9 @@ def collect_source(source_id: int) -> CollectReport:
         record.last_queried_at = utcnow()
         try:
             payloads = fetch_source_list_data(record)
-            SourceRegistry(source_type=record.source_type).ingest(payloads)
+            SourceRegistry(source_type=record.source_type).ingest(
+                payloads, origin_label=f"collect:{record.id}"
+            )
             (
                 get_rss_service() if record.source_type == "rss" else get_reader_service()
             ).registry.invalidate()

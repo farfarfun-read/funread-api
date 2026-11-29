@@ -4,6 +4,7 @@ from funread_api.security import require_reader, require_reader_admin, require_u
 
 from .auth import router as auth_router
 from .client_features import router as client_features_router
+from .merge import router as merge_router
 from .pool import router as pool_router
 from .reader import router as reader_router
 from .rss import router as rss_router
@@ -33,6 +34,7 @@ api_router.include_router(sso_router)
 #  该由普通读者账号够得着：能读不等于能管。
 api_router.include_router(sources_router, dependencies=[Depends(require_reader_admin)])
 api_router.include_router(pool_router, dependencies=[Depends(require_reader_admin)])
+api_router.include_router(merge_router, dependencies=[Depends(require_reader_admin)])
 
 #  The reader flow is stateless (search / parse / fetch) and may be opened up
 #  read-only with [auth] reader_public = true; writes still need an identity.
