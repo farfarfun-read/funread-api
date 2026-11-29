@@ -210,6 +210,7 @@ _update_check_tracker = TaskTracker()
 #  批量测试是**管理端**动作，按 scope 和发起人分开跟踪，不和读者的下载挤同一个池子
 _source_test_tracker = TaskTracker()
 _merge_task_tracker = TaskTracker()
+_publish_task_tracker = TaskTracker()
 
 
 def get_download_tracker() -> TaskTracker:
@@ -226,6 +227,10 @@ def get_source_test_tracker() -> TaskTracker:
 
 def get_merge_task_tracker() -> TaskTracker:
     return _merge_task_tracker
+
+
+def get_publish_task_tracker() -> TaskTracker:
+    return _publish_task_tracker
 
 
 @contextmanager
@@ -260,6 +265,7 @@ __all__ = [
     "engine_errors",
     "get_download_tracker",
     "get_merge_task_tracker",
+    "get_publish_task_tracker",
     "get_reader_service",
     "get_rss_service",
     "get_source_test_tracker",
