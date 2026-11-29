@@ -1,6 +1,6 @@
 [project]
 name = "funread-api"
-version = "1.2.15"
+version = "1.2.18"
 description = "funread 采集源管理后端服务"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -8,13 +8,13 @@ dependencies = [
     # [reader] pulls in lxml/cssselect/jsonpath-ng — the rule engine needs them,
     # the collection pipeline does not.
     # 阅读源规则入库、合并中心与静态订阅发布从 1.2.12 开始完整提供。
-    "funread[reader,js]>=1.2.12",
+    "funread[reader,js]>=1.2.17",
     "fastapi>=0.110.0",
     "uvicorn[standard]>=0.27.0",
     "pydantic>=2.0.0",
     "SQLAlchemy>=2.0.0",
     "requests>=2.28.0",
-    "funsecret>=1.4.88",
+    "funsecret>=2.1.1",
     # 读者账号（注册/登录/邀请码/角色）整套走 funauth。它要求 py3.12 + SQLAlchemy
     # async，这也是账号表建在本服务而不是 funread 核心库里的原因 —— 后者下限是
     # 3.11，不该为了账号功能抬高只用采集的人的 Python 下限。
@@ -40,7 +40,7 @@ license-files = ["LICENSE"]
 funread-api = "funread_api.cli:main"
 
 [project.optional-dependencies]
-publish = ["funread[publish]>=1.2.12"]
+publish = ["funread[publish]>=1.2.17"]
 dev = ["pytest>=7.0.0", "pytest-cov>=4.0.0", "httpx>=0.27.0", "httpx2>=0.1.0", "ruff>=0.1.0"]
 
 [project.urls]
@@ -82,3 +82,8 @@ ignore = ["E501"]
 # only sees it installed into site-packages and would otherwise split it away
 # from funread_api, which is how the import blocks are actually written.
 known-first-party = ["funread", "funread_api"]
+
+
+
+[tool.funbuild]
+latest-packages = ["funread", "funsecret"]
