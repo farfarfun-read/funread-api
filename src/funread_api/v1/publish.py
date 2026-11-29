@@ -149,7 +149,10 @@ def start_publish_snapshot(
     if not is_github_publish_configured():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="尚未配置 GitHub 发布能力（需安装 funread[publish] 并在 config.toml 的 [publish] 配置 github_token）",
+            detail=(
+                "尚未检测到 GitHub 发布凭证（需安装 funread[publish]；"
+                "自动复用 funsecret 中的 fundrive/github/access_token，也可在 config.toml [publish] 配置 github_token）"
+            ),
         )
 
     tracker = get_publish_task_tracker()
