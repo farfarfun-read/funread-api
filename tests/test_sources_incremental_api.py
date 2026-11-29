@@ -120,7 +120,7 @@ def test_async_two_phase_collect_advances_stop_and_resumes_history_cursor(monkey
         7: [{"sourceUrl": "https://rss7.example", "sourceName": "R7"}],
     }
 
-    def _fake_download_url(url: str, timeout: int = 15):
+    def _fake_download_url(url: str, timeout: int = 15, **_kwargs):
         sid = int(url.rsplit("/", 1)[-1].removesuffix(".json"))
         if sid not in repo:
             raise json.JSONDecodeError("html", "<html>跳转提示</html>", 0)
@@ -203,3 +203,55 @@ def test_collect_task_progress_404_for_unknown_task() -> None:
     with TestClient(create_app()) as client:
         resp = client.get("/api/v1/sources/collect-tasks/nonexistent-task")
         assert resp.status_code == 404
+
+
+def test_async_collect_aborts_and_preserves_cursor_on_persistent_network_errors(
+    monkeypatch,
+) -> None:
+    import requests
+
+    monkeypatch.setattr(sources_module, "validate_public_url", lambda _url: None)
+
+    def _always_fail(url: str, timeout: int = 30, **_kwargs):
+        raise requests.ConnectionError("proxy fake-ip blocked")
+
+    monkeypatch.setattr(source_storage, "download_source_list_url", _always_fail)
+    # Speed up test by disabling retries/sleep inside collect_incremental_source_list
+    orig_collect = source_storage.collect_incremental_source_list
+
+    def _fast_collect(*args, **kwargs):
+        kwargs["max_retries"] = 0
+        kwargs["retry_backoff_base"] = 0.0
+        kwargs["request_interval"] = 0.0
+        kwargs["max_consecutive_errors"] = 4
+        return orig_collect(*args, **kwargs)
+
+    monkeypatch.setattr(sources_module, "collect_incremental_source_list", _fast_collect)
+
+    with TestClient(create_app()) as client:
+        create_resp = client.post(
+            "/api/v1/sources",
+            json={
+                "url": "https://www.yckceo.com/yuedu/rsss/json/id/{id}.json",
+                "source_type": "rss",
+                "increment_start": 0,
+                "increment_stop": 200,
+            },
+        )
+        assert create_resp.status_code == 201
+        source_id = create_resp.json()["id"]
+
+        start_resp = client.post(
+            f"/api/v1/sources/{source_id}/collect-async",
+            json={"mode": "history_only", "history_limit": 50},
+        )
+        assert start_resp.status_code == 202
+        done_body = _wait_task(client, start_resp.json()["task_id"])
+        assert done_body["state"] == "error"
+        assert "已保护游标" in done_body["detail"]
+        assert "ConnectionError" in done_body["detail"]
+
+        listed = client.get("/api/v1/sources").json()["items"][0]
+        assert listed["increment_cursor"] is None  # cursor was NOT skipped past failures!
+        assert listed["last_error"] is not None
+        assert listed["consecutive_failures"] == 1

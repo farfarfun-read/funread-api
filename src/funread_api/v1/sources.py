@@ -519,18 +519,26 @@ def _run_collect_source_async(
         if is_incremental_source(snapshot):
             registry = SourceRegistry(source_type=snapshot.source_type)
             origin = f"collect:{source_id}"
+            persisted_items = 0
             tracker.progress(task_id, done=0, failed=0, detail="开始两阶段采集：阶段 1 增量追新…")
 
             def _on_batch(batch: list[object], new_stop: int, new_cursor: int | None) -> None:
+                nonlocal persisted_items
+                batch_items = count_source_payloads(batch) if batch else 0
                 if batch:
                     registry.ingest(batch, origin_label=origin)
                     _invalidate_registry(snapshot.source_type)
+                now_batch = utcnow()
                 with session_factory() as s:
                     rec = s.get(SourceListRecord, source_id)
                     if rec is not None:
                         rec.increment_stop = new_stop
                         rec.increment_cursor = new_cursor
-                        rec.last_queried_at = utcnow()
+                        rec.last_queried_at = now_batch
+                        if batch_items > 0:
+                            rec.source_count = max(0, rec.source_count) + batch_items
+                            rec.last_success_at = now_batch
+                            persisted_items += batch_items
                         s.commit()
 
             def _on_progress(done: int, total: int, detail: str) -> None:
@@ -547,27 +555,58 @@ def _run_collect_source_async(
             )
 
             now = utcnow()
+            remaining_items = max(0, result.total_items - persisted_items)
+            first_err = result.sample_errors[0] if result.sample_errors else "未知网络或源站异常"
+            cursor_note = (
+                "历史已回刷至起点"
+                if result.history_done
+                else f"回刷游标 {result.new_cursor if result.new_cursor is not None else result.new_stop}"
+            )
+
             with session_factory() as s:
                 rec = s.get(SourceListRecord, source_id)
                 if rec is not None:
                     rec.increment_stop = result.new_stop
                     rec.increment_cursor = result.new_cursor
                     rec.last_queried_at = now
-                    rec.last_success_at = now
-                    rec.consecutive_failures = 0
-                    rec.last_error = None
-                    if result.total_items > 0:
-                        rec.source_count = max(0, rec.source_count) + result.total_items
+                    if remaining_items > 0:
+                        rec.source_count = max(0, rec.source_count) + remaining_items
+                    if result.aborted_by_errors:
+                        rec.consecutive_failures += 1
+                        rec.last_error = (
+                            f"连续请求异常中止（共 {result.total_errors} 次，已暂停推进游标）："
+                            f"{first_err}"
+                        )[:2048]
+                    elif result.total_errors > 0:
+                        rec.last_success_at = now
+                        rec.consecutive_failures = 0
+                        rec.last_error = (
+                            f"本次采集有 {result.total_errors} 次请求异常（游标已保护，可重试）："
+                            f"{first_err}"
+                        )[:2048]
+                    else:
+                        rec.last_success_at = now
+                        rec.consecutive_failures = 0
+                        rec.last_error = None
                     s.commit()
 
-            cursor_note = (
-                "历史已回刷至起点"
-                if result.history_done
-                else f"回刷游标 {result.new_cursor if result.new_cursor is not None else result.new_stop}"
+            if result.aborted_by_errors:
+                abort_detail = (
+                    f"因连续请求异常中止（共 {result.total_errors} 次，已保护游标防止漏采）：{first_err} · "
+                    f"本次已入库 {result.total_items} 条（{cursor_note}）"
+                )
+                tracker.fail(task_id, abort_detail)
+                return
+
+            err_note = (
+                f" · 异常 {result.total_errors} 次（{first_err}，游标已保护）"
+                if result.total_errors > 0
+                else ""
             )
             summary = (
                 f"完成：增量命中 {result.new_hits}（{result.new_items} 条，上界 {result.new_stop}） · "
                 f"历史回刷命中 {result.history_hits}（{result.history_items} 条，{cursor_note}）"
+                f"{err_note}"
             )
             task = tracker.get(task_id)
             final_total = (
@@ -575,7 +614,7 @@ def _run_collect_source_async(
                 if task is not None
                 else max(1, result.new_probed + result.history_probed)
             )
-            tracker.finish(task_id, done=final_total, failed=0, detail=summary)
+            tracker.finish(task_id, done=final_total, failed=result.total_errors, detail=summary)
             return
 
         # Plain single-URL source fallback
