@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import time
+
 from fastapi.testclient import TestClient
 
-from funread.legado.reader import CandidateProbeResult
+from funread.legado.reader import AiMergeResult, CandidateProbeResult
 from funread_api.app import create_app
 from funread_api.v1 import merge as merge_v1
 
@@ -168,3 +170,183 @@ def test_merge_queue_detail_race_safe_merge_lock_and_reject(monkeypatch):
     )
     assert rollback.status_code == 200
     assert rollback.json()["source"]["manual_locked"] is True
+
+
+def test_merge_capabilities_and_ai_merge_gate(monkeypatch):
+    client = _client()
+    assert (
+        client.post(
+            "/api/v1/pool/import",
+            json={"source_type": "book", "sources": [BOOK_V1, BOOK_V2]},
+        ).status_code
+        == 201
+    )
+    url_id = client.get("/api/v1/merge/queue", params={"source_type": "book"}).json()["items"][0][
+        "url_id"
+    ]
+
+    # 未配置 LLM 时 capabilities 返回 False，调用 ai-merge 返回 503
+    monkeypatch.setattr(merge_v1, "is_ai_merge_configured", lambda: False)
+    caps_off = client.get("/api/v1/merge/capabilities")
+    assert caps_off.status_code == 200
+    assert caps_off.json() == {"ai_merge_enabled": False}
+    unconfigured = client.post(f"/api/v1/merge/book/{url_id}/ai-merge", json={})
+    assert unconfigured.status_code == 503
+
+    # 开启后：验证门禁不通过 -> ok=False, promoted=False，不污染生效规则
+    monkeypatch.setattr(merge_v1, "is_ai_merge_configured", lambda: True)
+    assert client.get("/api/v1/merge/capabilities").json() == {"ai_merge_enabled": True}
+
+    combined = {**BOOK_V1, "bookSourceName": "AI 合成版", "exploreUrl": "玄幻::/xuanhuan"}
+    monkeypatch.setattr(
+        merge_v1,
+        "ai_merge_candidates",
+        lambda *_a, **_kw: AiMergeResult(
+            ok=False,
+            verified=False,
+            reason="尝试组合规则",
+            merged_rules=combined,
+            probe_stage="toc",
+            probe_elapsed_ms=120,
+            probe_error="目录解析为空",
+        ),
+    )
+    gate_fail = client.post(
+        f"/api/v1/merge/book/{url_id}/ai-merge", json={"verify": True, "lock": True}
+    )
+    assert gate_fail.status_code == 200
+    gate_body = gate_fail.json()
+    assert gate_body["ok"] is False
+    assert gate_body["promoted"] is False
+    assert gate_body["verified"] is False
+    assert gate_body["probe_error"] == "目录解析为空"
+    assert client.get(f"/api/v1/merge/book/{url_id}").json()["source"]["manual_locked"] is False
+
+    # 验证门禁通过 -> 晋升并锁定
+    monkeypatch.setattr(
+        merge_v1,
+        "ai_merge_candidates",
+        lambda *_a, **_kw: AiMergeResult(
+            ok=True,
+            verified=True,
+            reason="组合 V1 搜索与 V2 发现页",
+            merged_rules=combined,
+            probe_stage="content",
+            probe_elapsed_ms=95,
+            probe_summary="正文 800 字",
+        ),
+    )
+    gate_ok = client.post(
+        f"/api/v1/merge/book/{url_id}/ai-merge", json={"verify": True, "lock": True}
+    )
+    assert gate_ok.status_code == 200
+    ok_body = gate_ok.json()
+    assert ok_body["ok"] is True
+    assert ok_body["promoted"] is True
+    assert ok_body["verified"] is True
+    assert ok_body["merged_candidate_id"] is not None
+    after = client.get(f"/api/v1/merge/book/{url_id}").json()
+    assert after["source"]["manual_locked"] is True
+    assert after["source"]["name"] == "AI 合成版"
+
+
+def test_auto_merge_background_batch_convergence(monkeypatch):
+    client = _client()
+    # 准备 2 个冲突站点：站点 1 未锁定，站点 2 人工锁定
+    site2_v1 = {
+        **BOOK_V1,
+        "bookSourceName": "锁定站-V1",
+        "bookSourceUrl": "https://locked-site.example.com",
+    }
+    site2_v2 = {
+        **BOOK_V2,
+        "bookSourceName": "锁定站-V2",
+        "bookSourceUrl": "https://locked-site.example.com",
+    }
+    assert (
+        client.post(
+            "/api/v1/pool/import",
+            json={"source_type": "book", "sources": [BOOK_V1, BOOK_V2, site2_v1, site2_v2]},
+        ).status_code
+        == 201
+    )
+
+    queue_items = client.get("/api/v1/merge/queue", params={"source_type": "book"}).json()["items"]
+    assert len(queue_items) == 2
+    site1_id = next(i["url_id"] for i in queue_items if i["domain"] == "novel-merge.example.com")
+    site2_id = next(i["url_id"] for i in queue_items if i["domain"] == "locked-site.example.com")
+
+    # 锁定站点 2
+    assert (
+        client.patch(f"/api/v1/merge/book/{site2_id}/lock", json={"locked": True}).status_code
+        == 200
+    )
+
+    def fake_race(candidates, source_type="book", keyword="斗破", max_workers=4):
+        out = []
+        for cid, raw, _ in candidates:
+            ok = raw["searchUrl"] == "/search?q={{key}}"
+            out.append(
+                (
+                    cid,
+                    CandidateProbeResult(
+                        ok=ok,
+                        stage="content" if ok else "search",
+                        elapsed_ms=80 if ok else 300,
+                        summary="正文 900 字" if ok else "",
+                        error="" if ok else "搜索空",
+                        stages_passed=4 if ok else 0,
+                    ),
+                )
+            )
+        out.sort(key=lambda pair: (0 if pair[1].ok else 1, pair[1].elapsed_ms))
+        return out
+
+    monkeypatch.setattr(merge_v1, "race_candidate_rules", fake_race)
+    monkeypatch.setattr(
+        merge_v1,
+        "probe_source_rules",
+        lambda raw, source_type="book", keyword="斗破": CandidateProbeResult(
+            ok=True, stage="content", elapsed_ms=100, summary="L2 验收通过", stages_passed=4
+        ),
+    )
+
+    accepted = client.post(
+        "/api/v1/merge/auto",
+        json={"source_type": "book", "limit": 10, "reject_failed": True, "lock_winners": False},
+    )
+    assert accepted.status_code == 202
+    acc_body = accepted.json()
+    assert acc_body["queued"] == 2
+    task_id = acc_body["task_id"]
+
+    # 轮询直到任务完成
+    progress = None
+    for _ in range(50):
+        resp = client.get(f"/api/v1/merge/auto/{task_id}")
+        assert resp.status_code == 200
+        progress = resp.json()
+        if progress["state"] != "running":
+            break
+        time.sleep(0.05)
+
+    assert progress is not None
+    assert progress["state"] == "done"
+    assert progress["total"] == 2
+    assert progress["done"] == 2
+    assert progress["failed"] == 0
+    assert "L2 补全 1" in progress["detail"]
+    assert "跳过锁定 1" in progress["detail"]
+
+    # 站点 1 的失败候选应已被自动忽略，仅留生效版本（已移出冲突队列或待合并数为 0）
+    site1_detail = client.get(f"/api/v1/merge/book/{site1_id}").json()
+    rejected = [c for c in site1_detail["candidates"] if c["status"] == "rejected"]
+    assert len(rejected) >= 1
+    active = next(c for c in site1_detail["candidates"] if c["is_active"])
+    assert active["origin_label"] == "auto:L2"
+    assert active["rules"].get("exploreUrl") == "玄幻::/xuanhuan"
+
+    # 站点 2 保持锁定未被动过
+    site2_detail = client.get(f"/api/v1/merge/book/{site2_id}").json()
+    assert site2_detail["source"]["manual_locked"] is True
+    assert not any(c["origin_label"].startswith("auto:") for c in site2_detail["candidates"])

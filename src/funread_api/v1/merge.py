@@ -1,11 +1,13 @@
-"""B 端候选合并中心接口：待合并队列、候选 Diff、L1 实测赛马、L2 安全补全合并、晋升与锁定。"""
+"""B 端候选合并中心接口：待合并队列、候选 Diff、L1 实测赛马、L2 安全补全、L3 诊断 AI 合并与批量自动收敛。"""
 
 from __future__ import annotations
 
+import logging
+import threading
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
@@ -13,10 +15,12 @@ from funread.legado.engine import load_source
 from funread.legado.reader import (
     ReaderSourceCandidate,
     ReaderSourcePref,
+    ai_merge_candidates,
     compute_candidate_diff,
     compute_candidate_quality,
     compute_semantic_md5,
     get_source_candidate,
+    is_ai_merge_configured,
     list_source_candidates,
     probe_source_rules,
     promote_source_rules,
@@ -30,8 +34,11 @@ from funread.legado.reader import (
     summarize_merge_queue,
 )
 from funread.legado.reader.storage import get_session_factory
+from funread_api.security import CurrentUser, require_reader_admin
 
-from .deps import get_reader_service, get_rss_service
+from .deps import get_merge_task_tracker, get_reader_service, get_rss_service
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/merge", tags=["merge"])
 
@@ -206,6 +213,95 @@ class MergeLockOut(BaseModel):
     manual_locked: bool
 
 
+class MergeCapabilitiesOut(BaseModel):
+    ai_merge_enabled: bool
+
+
+class AiMergeIn(BaseModel):
+    keyword: str = Field(default="斗破", min_length=1, max_length=64)
+    verify: bool = True
+    lock: bool | None = None
+
+
+class AiMergeOut(BaseModel):
+    ok: bool
+    promoted: bool
+    verified: bool
+    reason: str
+    merged_candidate_id: int | None = None
+    probe_stage: str = ""
+    probe_elapsed_ms: int = 0
+    probe_summary: str = ""
+    probe_error: str = ""
+    merged_rules: dict[str, Any]
+
+
+class AutoMergeIn(BaseModel):
+    source_type: str = Field(default="book", pattern="^(book|rss)$")
+    limit: int = Field(default=20, ge=1, le=200)
+    keyword: str = Field(default="斗破", min_length=1, max_length=64)
+    reject_failed: bool = True
+    lock_winners: bool = False
+
+
+class AutoMergeAccepted(BaseModel):
+    task_id: str
+    queued: int
+
+
+class AutoMergeProgress(BaseModel):
+    task_id: str
+    state: str
+    total: int
+    done: int
+    failed: int
+    detail: str = ""
+
+
+def _promote_cleaned_rules(
+    source_type: str,
+    url_id: int,
+    raw_rules: dict[str, Any],
+    *,
+    fallback_name: str = "",
+    origin_label: str,
+    lock: bool | None = None,
+    database_url: str | None = None,
+) -> ReaderSourceCandidate:
+    with get_session_factory(database_url)() as session:
+        prev = session.get(ReaderSourcePref, (source_type, int(url_id)))
+        prev_md5 = (
+            compute_semantic_md5(prev.source_json, source_type=source_type)
+            if (prev and isinstance(prev.source_json, dict))
+            else None
+        )
+
+    cleaned = strip_storage_bloat(raw_rules)
+    spec = load_source(cleaned, source_type=source_type)
+    has_explore = bool(
+        any(kind.url for kind in spec.explore_kinds())
+        and (spec.has_rule("ruleExplore", "bookList") or spec.has_rule("ruleSearch", "bookList"))
+    )
+    merged_md5 = compute_semantic_md5(cleaned, source_type=source_type)
+    _, promoted_cand = promote_source_rules(
+        source_type,
+        url_id,
+        cleaned,
+        name=(spec.name or fallback_name or "")[:255],
+        is_complete=bool(spec.is_complete),
+        needs_js=bool(spec.needs_js()),
+        has_explore=has_explore,
+        quality_score=compute_candidate_quality(spec),
+        semantic_md5=merged_md5,
+        origin_label=origin_label,
+        lock=lock,
+        previous_md5=prev_md5,
+        database_url=database_url,
+    )
+    _service(source_type).registry.invalidate(url_id)
+    return promoted_cand
+
+
 def _candidate_to_out(row: ReaderSourceCandidate, active_md5: str) -> CandidateOut:
     return CandidateOut(
         id=int(row.id),
@@ -338,6 +434,191 @@ def list_merge_queue(
         limit=limit,
         offset=offset,
         summary=summary,
+    )
+
+
+@router.get("/capabilities", response_model=MergeCapabilitiesOut)
+def get_merge_capabilities() -> MergeCapabilitiesOut:
+    """查询当前实例支持的合并能力（如 L3 AI 诊断合并是否已配置模型服务）。"""
+    return MergeCapabilitiesOut(ai_merge_enabled=is_ai_merge_configured())
+
+
+def _run_auto_merge(
+    task_id: str,
+    source_type: str,
+    url_ids: list[int],
+    keyword: str,
+    reject_failed: bool,
+    lock_winners: bool,
+    database_url: str | None,
+) -> None:
+    """后台逐站执行 L1 赛马 + L2 安全补全与实测验收，自动收敛冲突队列。"""
+    tracker = get_merge_task_tracker()
+    done = 0
+    failed = 0
+    promoted_l1 = 0
+    merged_l2 = 0
+    unresolved = 0
+    skipped_locked = 0
+
+    def _summary() -> str:
+        return (
+            f"L1 晋升 {promoted_l1} · L2 补全 {merged_l2} · "
+            f"未解决 {unresolved} · 跳过锁定 {skipped_locked}"
+        )
+
+    try:
+        for url_id in url_ids:
+            with get_session_factory(database_url)() as session:
+                pref = session.get(ReaderSourcePref, (source_type, int(url_id)))
+            if pref is not None and pref.manual_locked:
+                skipped_locked += 1
+                done += 1
+                tracker.progress(task_id, done=done, failed=failed, detail=_summary())
+                continue
+
+            candidates = list_source_candidates(
+                source_type, url_id, include_rejected=False, database_url=database_url
+            )
+            if len(candidates) < 2:
+                done += 1
+                tracker.progress(task_id, done=done, failed=failed, detail=_summary())
+                continue
+
+            pool_cands = candidates[:6]
+            by_id = {int(c.id): c for c in pool_cands}
+            ranked = race_candidate_rules(
+                [(int(c.id), c.source_json, int(c.quality_score or 0)) for c in pool_cands],
+                source_type=source_type,
+                keyword=keyword,
+                max_workers=min(4, len(pool_cands)),
+            )
+            for cid, res in ranked:
+                record_candidate_probe(
+                    cid,
+                    ok=res.ok,
+                    stage=res.stage,
+                    elapsed_ms=res.elapsed_ms,
+                    summary=res.summary,
+                    error=res.error,
+                    database_url=database_url,
+                )
+
+            if ranked and ranked[0][1].ok:
+                winner_id = ranked[0][0]
+                winner_cand = by_id[winner_id]
+                donors = [c.source_json for c in pool_cands if int(c.id) != winner_id]
+                merged_rules, filled_fields = safe_merge_rules(
+                    winner_cand.source_json, donors, source_type=source_type
+                )
+                use_l2 = False
+                if filled_fields:
+                    l2_probe = probe_source_rules(
+                        merged_rules, source_type=source_type, keyword=keyword
+                    )
+                    use_l2 = bool(l2_probe.ok)
+
+                if use_l2:
+                    promoted_cand = _promote_cleaned_rules(
+                        source_type,
+                        url_id,
+                        merged_rules,
+                        fallback_name=winner_cand.name or "",
+                        origin_label="auto:L2",
+                        lock=True if lock_winners else None,
+                        database_url=database_url,
+                    )
+                    merged_l2 += 1
+                else:
+                    promoted_cand = _promote_cleaned_rules(
+                        source_type,
+                        url_id,
+                        winner_cand.source_json,
+                        fallback_name=winner_cand.name or "",
+                        origin_label="auto:L1",
+                        lock=True if lock_winners else None,
+                        database_url=database_url,
+                    )
+                    promoted_l1 += 1
+
+                if reject_failed:
+                    for cid, res in ranked:
+                        if not res.ok and cid != int(promoted_cand.id):
+                            set_candidate_status(cid, "rejected", database_url=database_url)
+            else:
+                unresolved += 1
+                failed += 1
+
+            done += 1
+            tracker.progress(task_id, done=done, failed=failed, detail=_summary())
+
+        tracker.finish(task_id, done=done, failed=failed, detail=_summary())
+    except Exception as exc:  # noqa: BLE001 — 后台任务异常必须回写 tracker
+        logger.exception("批量自动合并任务异常中断")
+        tracker.fail(task_id, f"{type(exc).__name__}: {exc}")
+
+
+@router.post("/auto", response_model=AutoMergeAccepted, status_code=status.HTTP_202_ACCEPTED)
+def start_auto_merge(
+    payload: AutoMergeIn,
+    actor: CurrentUser = Depends(require_reader_admin),
+) -> AutoMergeAccepted:
+    """后台一键批量自动收敛：跳过人工锁定站点，依次执行 L1 赛马 + L2 补全与实测验收。"""
+    tracker = get_merge_task_tracker()
+    scope = f"auto-merge:{payload.source_type}"
+    active = tracker.active_for(scope, actor.user_id)
+    if active is not None:
+        return AutoMergeAccepted(task_id=active.task_id, queued=active.total)
+
+    db_url = _database_url(payload.source_type)
+    raw_items, _ = query_merge_queue(
+        payload.source_type,
+        only_conflicts=True,
+        limit=payload.limit,
+        offset=0,
+        database_url=db_url,
+    )
+    url_ids = [int(item["url_id"]) for item in raw_items]
+    if not url_ids:
+        task = tracker.start(scope, actor.user_id, total=0)
+        tracker.finish(task.task_id, done=0, failed=0, detail="当前没有待合并冲突站点")
+        return AutoMergeAccepted(task_id=task.task_id, queued=0)
+
+    task = tracker.start(scope, actor.user_id, total=len(url_ids))
+    worker = threading.Thread(
+        target=_run_auto_merge,
+        args=(
+            task.task_id,
+            payload.source_type,
+            url_ids,
+            payload.keyword,
+            payload.reject_failed,
+            payload.lock_winners,
+            db_url,
+        ),
+        name=f"auto-merge-{task.task_id[:8]}",
+        daemon=True,
+    )
+    worker.start()
+    return AutoMergeAccepted(task_id=task.task_id, queued=len(url_ids))
+
+
+@router.get("/auto/{task_id}", response_model=AutoMergeProgress)
+def get_auto_merge_progress(
+    task_id: str,
+    actor: CurrentUser = Depends(require_reader_admin),
+) -> AutoMergeProgress:
+    """查询批量自动收敛后台任务的实时进度与统计摘要。"""
+    task = get_merge_task_tracker().get(task_id)
+    if task is None or task.user_id != actor.user_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="没有这个合并任务")
+    return AutoMergeProgress(
+        task_id=task.task_id,
+        state=task.state,
+        total=task.total,
+        done=task.done,
+        failed=task.failed,
+        detail=task.detail or "",
     )
 
 
@@ -529,6 +810,105 @@ def safe_merge_site(source_type: str, url_id: int, payload: SafeMergeIn) -> Safe
         probe_summary=probe_summary,
         probe_error=probe_error,
         merged_rules=merged_rules,
+    )
+
+
+@router.post("/{source_type}/{url_id}/ai-merge", response_model=AiMergeOut)
+def ai_merge_site(source_type: str, url_id: int, payload: AiMergeIn) -> AiMergeOut:
+    """L3 诊断式 AI 合并：结合 L1 实测诊断日志由大模型合成最优规则，并通过实测门禁后才晋升。"""
+    _validate_source_type(source_type)
+    if not is_ai_merge_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="尚未配置 AI 合并模型服务（请在 config.toml 的 [llm] 段配置 api_key / base_url / model）",
+        )
+
+    db_url = _database_url(source_type)
+    candidates = list_source_candidates(
+        source_type, url_id, include_rejected=False, database_url=db_url
+    )
+    if len(candidates) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="至少需要 2 个未忽略的候选版本才能执行 AI 诊断合并",
+        )
+
+    with get_session_factory(db_url)() as session:
+        pref = session.get(ReaderSourcePref, (source_type, int(url_id)))
+    sample_rules = (
+        pref.source_json
+        if (pref and isinstance(pref.source_json, dict))
+        else candidates[0].source_json
+    )
+    expected_host = _domain(sample_rules, source_type)
+
+    cand_inputs = [
+        {
+            "id": int(c.id),
+            "rules": c.source_json,
+            "probe_ok": c.probe_ok,
+            "probe_stage": c.probe_stage or "",
+            "probe_summary": c.probe_summary or "",
+            "probe_error": c.probe_error or "",
+        }
+        for c in candidates
+    ]
+
+    try:
+        res = ai_merge_candidates(
+            cand_inputs,
+            source_type=source_type,
+            expected_hostname=expected_host,
+            keyword=payload.keyword,
+            verify=payload.verify,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=f"AI 合并服务调用失败：{exc}"
+        ) from exc
+
+    if not res.ok:
+        return AiMergeOut(
+            ok=False,
+            promoted=False,
+            verified=res.verified,
+            reason=res.reason,
+            merged_candidate_id=None,
+            probe_stage=res.probe_stage,
+            probe_elapsed_ms=res.probe_elapsed_ms,
+            probe_summary=res.probe_summary,
+            probe_error=res.probe_error,
+            merged_rules=res.merged_rules,
+        )
+
+    promoted_cand = _promote_cleaned_rules(
+        source_type,
+        url_id,
+        res.merged_rules,
+        fallback_name=(pref.name if pref else candidates[0].name) or "",
+        origin_label="merge:L3",
+        lock=payload.lock,
+        database_url=db_url,
+    )
+    return AiMergeOut(
+        ok=True,
+        promoted=True,
+        verified=res.verified,
+        reason=res.reason,
+        merged_candidate_id=int(promoted_cand.id),
+        probe_stage=res.probe_stage,
+        probe_elapsed_ms=res.probe_elapsed_ms,
+        probe_summary=res.probe_summary,
+        probe_error=res.probe_error,
+        merged_rules=res.merged_rules,
     )
 
 

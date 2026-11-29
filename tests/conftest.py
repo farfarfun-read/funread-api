@@ -8,6 +8,8 @@ from funread_api import accounts as accounts_module
 from funread_api.user_data import reset_client_data_init_cache
 from funread_api.v1.deps import (
     get_download_tracker,
+    get_merge_task_tracker,
+    get_source_test_tracker,
     get_update_check_tracker,
     reset_reader_services,
 )
@@ -91,10 +93,14 @@ def _isolate_database(tmp_path, monkeypatch):
     reset_reader_services()
     get_download_tracker().clear()
     get_update_check_tracker().clear()
+    get_source_test_tracker().clear()
+    get_merge_task_tracker().clear()
     yield
     reset_reader_services()
     get_download_tracker().clear()
     get_update_check_tracker().clear()
+    get_source_test_tracker().clear()
+    get_merge_task_tracker().clear()
     #  The account engine is async and cached by URL like the others, but it
     #  also has to be *disposed*: aiosqlite puts every connection on its own
     #  thread, and 600-odd tests each leaking one ends the run with

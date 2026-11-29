@@ -147,7 +147,7 @@ class TaskTracker:
             self._tasks[task.task_id] = task
         return task
 
-    def progress(self, task_id: str, *, done: int, failed: int) -> None:
+    def progress(self, task_id: str, *, done: int, failed: int, detail: str | None = None) -> None:
         """Mid-flight update. The job stays ``running``."""
         with self._lock:
             task = self._tasks.get(task_id)
@@ -155,8 +155,10 @@ class TaskTracker:
                 return
             task.done = done
             task.failed = failed
+            if detail is not None:
+                task.detail = detail[:500]
 
-    def finish(self, task_id: str, *, done: int, failed: int) -> None:
+    def finish(self, task_id: str, *, done: int, failed: int, detail: str | None = None) -> None:
         """Counts come in already mapped -- each job's stats dict has its own keys."""
         with self._lock:
             task = self._tasks.get(task_id)
@@ -164,6 +166,8 @@ class TaskTracker:
                 return
             task.done = done
             task.failed = failed
+            if detail is not None:
+                task.detail = detail[:500]
             task.state = "done"
             task.finished_at = time.time()
 
@@ -205,6 +209,7 @@ _download_tracker = TaskTracker()
 _update_check_tracker = TaskTracker()
 #  批量测试是**管理端**动作，按 scope 和发起人分开跟踪，不和读者的下载挤同一个池子
 _source_test_tracker = TaskTracker()
+_merge_task_tracker = TaskTracker()
 
 
 def get_download_tracker() -> TaskTracker:
@@ -217,6 +222,10 @@ def get_update_check_tracker() -> TaskTracker:
 
 def get_source_test_tracker() -> TaskTracker:
     return _source_test_tracker
+
+
+def get_merge_task_tracker() -> TaskTracker:
+    return _merge_task_tracker
 
 
 @contextmanager
@@ -250,6 +259,7 @@ __all__ = [
     "TaskTracker",
     "engine_errors",
     "get_download_tracker",
+    "get_merge_task_tracker",
     "get_reader_service",
     "get_rss_service",
     "get_source_test_tracker",
