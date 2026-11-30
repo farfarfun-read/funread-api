@@ -127,6 +127,18 @@ def test_async_two_phase_collect_advances_stop_and_resumes_history_cursor(monkey
         return repo[sid]
 
     monkeypatch.setattr(source_storage, "download_source_list_url", _fake_download_url)
+    monkeypatch.setattr(source_storage, "YCKCEO_DEFAULT_INTERVAL", 0.0)
+
+    # Mock yckceo index page so the API test exercises live-ID index discovery with zero network!
+    from funread.legado.manage.source import YckceoIndexPage
+
+    monkeypatch.setattr(
+        source_storage,
+        "fetch_yckceo_index_page",
+        lambda _tpl, _page, **_kw: YckceoIndexPage(
+            page=1, ids=(7, 5, 4, 2, 0), total_count=5, total_pages=1
+        ),
+    )
 
     with TestClient(create_app()) as client:
         create_resp = client.post(
@@ -141,13 +153,13 @@ def test_async_two_phase_collect_advances_stop_and_resumes_history_cursor(monkey
         assert create_resp.status_code == 201
         source_id = create_resp.json()["id"]
 
-        # Run 1: incremental frontier probes 5 (hit), 6 (miss), 7 (hit), 8..10 (3 misses -> stop=8)
-        #        history backfill sweeps 4, 3, 2 (history_limit=3 -> cursor=2)
+        # Run 1: index page yields live new IDs [5, 7] -> stop=8;
+        #        and live history IDs [4, 2, 0], history_limit=2 -> fetches [4, 2] -> cursor=2
         start_resp = client.post(
             f"/api/v1/sources/{source_id}/collect-async",
             json={
                 "mode": "incremental_and_history",
-                "history_limit": 3,
+                "history_limit": 2,
                 "max_new_ids": 20,
                 "max_consecutive_misses": 3,
             },
@@ -216,6 +228,13 @@ def test_async_collect_aborts_and_preserves_cursor_on_persistent_network_errors(
         raise requests.ConnectionError("proxy fake-ip blocked")
 
     monkeypatch.setattr(source_storage, "download_source_list_url", _always_fail)
+    monkeypatch.setattr(
+        source_storage,
+        "fetch_yckceo_index_page",
+        lambda _tpl, _page, **_kw: (_ for _ in ()).throw(
+            requests.ConnectionError("proxy fake-ip blocked")
+        ),
+    )
     # Speed up test by disabling retries/sleep inside collect_incremental_source_list
     orig_collect = source_storage.collect_incremental_source_list
 
