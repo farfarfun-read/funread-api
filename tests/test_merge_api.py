@@ -387,3 +387,80 @@ def test_merge_lightweight_detail_and_lazy_candidate_rules():
     assert rules_body["rules_bytes"] > 0
 
     assert client.get("/api/v1/merge/candidates/999999999/rules").status_code == 404
+
+
+def test_merge_field_consolidation_master_overlay_and_batch():
+    client = _client()
+    v1 = {
+        **BOOK_V1,
+        "bookSourceName": "✨ 测试站 [by.张三]",
+        "exploreUrl": "玄幻::/xuanhuan",
+        "ruleExplore": {"bookList": "class.exp", "name": "a@text", "bookUrl": "a@href"},
+    }
+    v2 = {
+        **BOOK_V2,
+        "bookSourceName": "🍅 测试站 #2",
+        "exploreUrl": "[{'title':'玄幻','url':'/xuanhuan'},{'title':'仙侠','url':'/xianxia'}]",
+    }
+    assert (
+        client.post(
+            "/api/v1/pool/import",
+            json={"source_type": "book", "sources": [v1, v2]},
+        ).status_code
+        == 201
+    )
+    url_id = client.get("/api/v1/merge/queue", params={"source_type": "book"}).json()["items"][0][
+        "url_id"
+    ]
+
+    # 单站逐字段抽取合并：生成站点主源，exploreUrl 统一转 JSON 数组并置空副源
+    cons = client.post(f"/api/v1/merge/book/{url_id}/consolidate", json={"dry_run": False})
+    assert cons.status_code == 200
+    c_body = cons.json()
+    assert c_body["master_name"] == "测试站"
+    assert c_body["explore_items"] == 2
+    assert "exploreUrl" in c_body["master_fields"]
+
+    # 轻量详情应返回 master 摘要与 is_delta=True 副源
+    detail = client.get(f"/api/v1/merge/book/{url_id}", params={"include_rules": False}).json()
+    assert detail["master"] is not None
+    assert "exploreUrl" in detail["master"]["consolidated_fields"]
+    active = [c for c in detail["candidates"] if c["status"] not in ("rejected", "merged")]
+    assert len(active) == 2
+    assert all(c["is_delta"] is True for c in active)
+
+    # 懒加载主源完整 JSON 与单副源拼装后的完整 JSON（副源虽置空了 exploreUrl，但拼装后自动从主源补齐！）
+    m_rules = client.get(f"/api/v1/merge/book/{url_id}/master/rules")
+    assert m_rules.status_code == 200
+    assert m_rules.json()["master_json"]["bookSourceName"] == "测试站"
+
+    sub_rules = client.get(f"/api/v1/merge/candidates/{active[0]['id']}/rules").json()
+    assert sub_rules["is_delta"] is True
+    assert "exploreUrl" not in sub_rules["delta_rules"]
+    assert "exploreUrl" in sub_rules["rules"]
+    assert sub_rules["rules"]["bookSourceName"] == "测试站"
+
+    # 晋升任意增量副源时自动从主源补齐 exploreUrl 写入生效池
+    prom = client.post(
+        f"/api/v1/merge/book/{url_id}/promote",
+        params={"include_rules": True},
+        json={"candidate_id": active[1]["id"], "lock": False},
+    )
+    assert prom.status_code == 200
+
+    # 批量后台字段收敛接口
+    batch = client.post(
+        "/api/v1/merge/consolidate/batch",
+        json={"source_type": "book", "limit": 10, "dry_run": True},
+    )
+    assert batch.status_code == 202
+    task_id = batch.json()["task_id"]
+    prog = None
+    for _ in range(50):
+        resp = client.get(f"/api/v1/merge/consolidate/{task_id}")
+        assert resp.status_code == 200
+        prog = resp.json()
+        if prog["state"] != "running":
+            break
+        time.sleep(0.05)
+    assert prog is not None and prog["state"] == "done"
