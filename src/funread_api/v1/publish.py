@@ -50,7 +50,7 @@ class PublishPreviewOut(BaseModel):
 class PublishSnapshotIn(BaseModel):
     force: bool = False
     cleanup_legacy: bool = False
-    max_items_per_part: int = Field(default=200, ge=20, le=500)
+    max_items_per_part: int = Field(default=500, ge=20, le=2000)
 
 
 class PublishTaskAccepted(BaseModel):
