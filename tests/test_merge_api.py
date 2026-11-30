@@ -350,3 +350,40 @@ def test_auto_merge_background_batch_convergence(monkeypatch):
     site2_detail = client.get(f"/api/v1/merge/book/{site2_id}").json()
     assert site2_detail["source"]["manual_locked"] is True
     assert not any(c["origin_label"].startswith("auto:") for c in site2_detail["candidates"])
+
+
+def test_merge_lightweight_detail_and_lazy_candidate_rules():
+    client = _client()
+    assert (
+        client.post(
+            "/api/v1/pool/import",
+            json={"source_type": "book", "sources": [BOOK_V1, BOOK_V2]},
+        ).status_code
+        == 201
+    )
+    url_id = client.get("/api/v1/merge/queue", params={"source_type": "book"}).json()["items"][0][
+        "url_id"
+    ]
+
+    # include_rules=false 时不下发完整 rules，只返回截断预览和字节体积
+    light = client.get(f"/api/v1/merge/book/{url_id}", params={"include_rules": False})
+    assert light.status_code == 200
+    body = light.json()
+    assert "searchUrl" in body["diff_fields"]
+    assert "exploreUrl" in body["diff_fields"]
+    assert len(body["candidates"]) == 2
+    for cand in body["candidates"]:
+        assert cand["rules"] == {}
+        assert cand["rules_bytes"] > 0
+        assert "searchUrl" in cand["field_previews"]
+
+    # 点击「查看 JSON」时按需懒加载单条候选完整规则
+    cid = body["candidates"][0]["id"]
+    rules_resp = client.get(f"/api/v1/merge/candidates/{cid}/rules")
+    assert rules_resp.status_code == 200
+    rules_body = rules_resp.json()
+    assert rules_body["id"] == cid
+    assert rules_body["rules"]["bookSourceUrl"] == "https://novel-merge.example.com"
+    assert rules_body["rules_bytes"] > 0
+
+    assert client.get("/api/v1/merge/candidates/999999999/rules").status_code == 404

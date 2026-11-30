@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from typing import Any
@@ -9,7 +10,8 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.orm import defer
 
 from funread.legado.engine import load_source
 from funread.legado.reader import (
@@ -18,10 +20,12 @@ from funread.legado.reader import (
     ai_merge_candidates,
     compute_candidate_diff,
     compute_candidate_quality,
+    compute_merge_queue_diffs,
     compute_semantic_md5,
     get_source_candidate,
     is_ai_merge_configured,
     list_source_candidates,
+    load_merge_site_previews,
     probe_source_rules,
     promote_source_rules,
     query_merge_queue,
@@ -33,7 +37,7 @@ from funread.legado.reader import (
     strip_storage_bloat,
     summarize_merge_queue,
 )
-from funread.legado.reader.storage import get_session_factory
+from funread.legado.reader.storage import get_session_factory, get_source_json
 from funread_api.security import CurrentUser, require_reader_admin
 
 from .deps import get_merge_task_tracker, get_reader_service, get_rss_service
@@ -64,15 +68,30 @@ def _iso(value: Any) -> str:
     return value.isoformat() if value else ""
 
 
-def _domain(raw_rules: dict[str, Any] | None, source_type: str) -> str:
-    if not isinstance(raw_rules, dict):
+def _domain_from_url(url: str) -> str:
+    if not url:
         return ""
-    key = "bookSourceUrl" if source_type == "book" else "sourceUrl"
-    url = str(raw_rules.get(key) or "")
     try:
         return urlsplit(url).hostname or ""
     except ValueError:
         return ""
+
+
+def _domain(raw_rules: dict[str, Any] | None, source_type: str) -> str:
+    if not isinstance(raw_rules, dict):
+        return ""
+    key = "bookSourceUrl" if source_type == "book" else "sourceUrl"
+    return _domain_from_url(str(raw_rules.get(key) or ""))
+
+
+def _format_preview(value: Any, max_len: int = 160) -> str:
+    if value is None or value == "":
+        return ""
+    if isinstance(value, str):
+        text = value.strip()
+    else:
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return f"{text[:max_len]}…" if len(text) > max_len else text
 
 
 def _source_url(raw_rules: dict[str, Any] | None, source_type: str) -> str:
@@ -134,7 +153,20 @@ class CandidateOut(BaseModel):
     probe_error: str
     probed_at: str
     created_at: str
+    rules: dict[str, Any] = Field(default_factory=dict)
+    field_previews: dict[str, str] = Field(default_factory=dict)
+    rules_bytes: int = 0
+    explore_bytes: int = 0
+
+
+class CandidateRulesOut(BaseModel):
+    id: int
+    source_type: str
+    url_id: int
+    semantic_md5: str
     rules: dict[str, Any]
+    rules_bytes: int
+    explore_bytes: int
 
 
 class MergeSiteActiveOut(BaseModel):
@@ -302,7 +334,22 @@ def _promote_cleaned_rules(
     return promoted_cand
 
 
-def _candidate_to_out(row: ReaderSourceCandidate, active_md5: str) -> CandidateOut:
+def _candidate_to_out(
+    row: ReaderSourceCandidate,
+    active_md5: str,
+    *,
+    include_rules: bool = True,
+    field_previews: dict[str, str] | None = None,
+    rules_bytes: int = 0,
+    explore_bytes: int = 0,
+) -> CandidateOut:
+    raw_rules = row.source_json if (include_rules and isinstance(row.source_json, dict)) else {}
+    if include_rules and raw_rules and rules_bytes == 0:
+        explore_key = "exploreUrl" if row.source_type == "book" else "sortUrl"
+        rules_bytes = len(
+            json.dumps(raw_rules, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+        explore_bytes = len(str(raw_rules.get(explore_key) or "").encode("utf-8"))
     return CandidateOut(
         id=int(row.id),
         source_type=row.source_type,
@@ -323,12 +370,96 @@ def _candidate_to_out(row: ReaderSourceCandidate, active_md5: str) -> CandidateO
         probe_error=row.probe_error or "",
         probed_at=_iso(row.probed_at),
         created_at=_iso(row.created_at),
-        rules=row.source_json if isinstance(row.source_json, dict) else {},
+        rules=raw_rules,
+        field_previews=field_previews or {},
+        rules_bytes=rules_bytes,
+        explore_bytes=explore_bytes,
     )
 
 
-def _load_site_detail(source_type: str, url_id: int) -> MergeSiteDetailOut:
+def _load_site_detail(
+    source_type: str,
+    url_id: int,
+    *,
+    include_rules: bool = True,
+) -> MergeSiteDetailOut:
     db_url = _database_url(source_type)
+    url_key = "bookSourceUrl" if source_type == "book" else "sourceUrl"
+
+    if not include_rules:
+        # 轻量极速路径：不把数 MB source_json 拖出数据库，直接在 PG 侧算 diff 与截断预览
+        with get_session_factory(db_url)() as session:
+            dialect = session.bind.dialect.name if session.bind is not None else ""
+            if dialect == "postgresql":
+                url_col = func.coalesce(ReaderSourcePref.source_json.op("->>")(url_key), "")
+            else:
+                url_col = func.coalesce(
+                    func.json_extract(ReaderSourcePref.source_json, f"$.{url_key}"), ""
+                )
+            pref_row = session.execute(
+                select(ReaderSourcePref, url_col)
+                .options(defer(ReaderSourcePref.source_json))
+                .where(
+                    ReaderSourcePref.source_type == source_type,
+                    ReaderSourcePref.url_id == int(url_id),
+                )
+            ).first()
+            pref = pref_row[0] if pref_row else None
+            pref_url = str(pref_row[1] or "") if pref_row else ""
+
+        candidates = list_source_candidates(
+            source_type, url_id, include_rejected=True, load_json=False, database_url=db_url
+        )
+        if pref is None and not candidates:
+            raise HTTPException(status_code=404, detail="未找到该站点的候选记录")
+
+        preview_bundle = load_merge_site_previews(source_type, url_id, database_url=db_url)
+        diff_fields: list[str] = preview_bundle["diff_fields"]
+        previews_by_cand: dict[int, dict[str, str]] = preview_bundle["previews_by_cand"]
+        sizes_by_cand: dict[int, tuple[int, int]] = preview_bundle["sizes_by_cand"]
+
+        promoted = next((c for c in candidates if c.status == "promoted"), None)
+        if promoted is not None:
+            active_md5 = promoted.semantic_md5
+        elif pref is not None:
+            active_rules = get_source_json(source_type, url_id, database_url=db_url)
+            active_md5 = (
+                compute_semantic_md5(active_rules, source_type=source_type)
+                if isinstance(active_rules, dict)
+                else ""
+            )
+        else:
+            active_md5 = ""
+
+        resolved_url = pref_url or str(preview_bundle.get("fallback_source_url") or "")
+        return MergeSiteDetailOut(
+            source=MergeSiteActiveOut(
+                source_type=source_type,
+                url_id=int(url_id),
+                name=(pref.name if pref else candidates[0].name) or f"源 {url_id}",
+                source_url=resolved_url,
+                domain=_domain_from_url(resolved_url),
+                enabled=bool(pref.enabled) if pref else False,
+                manual_locked=bool(pref.manual_locked) if pref else False,
+                active_md5=active_md5,
+                last_ok_at=_iso(pref.last_ok_at) if pref else "",
+                last_test_ok=pref.last_test_ok if pref else None,
+                fail_count=int(pref.fail_count or 0) if pref else 0,
+            ),
+            diff_fields=diff_fields,
+            candidates=[
+                _candidate_to_out(
+                    c,
+                    active_md5,
+                    include_rules=False,
+                    field_previews=previews_by_cand.get(int(c.id), {}),
+                    rules_bytes=sizes_by_cand.get(int(c.id), (0, 0))[0],
+                    explore_bytes=sizes_by_cand.get(int(c.id), (0, 0))[1],
+                )
+                for c in candidates
+            ],
+        )
+
     with get_session_factory(db_url)() as session:
         pref = session.get(ReaderSourcePref, (source_type, int(url_id)))
     candidates = list_source_candidates(
@@ -362,7 +493,23 @@ def _load_site_detail(source_type: str, url_id: int) -> MergeSiteDetailOut:
             fail_count=int(pref.fail_count or 0) if pref else 0,
         ),
         diff_fields=diff_fields,
-        candidates=[_candidate_to_out(c, active_md5) for c in candidates],
+        candidates=[
+            _candidate_to_out(
+                c,
+                active_md5,
+                include_rules=True,
+                field_previews=(
+                    {
+                        field: _format_preview(c.source_json.get(field))
+                        for field in diff_fields
+                        if c.source_json.get(field) not in (None, "", {}, [])
+                    }
+                    if isinstance(c.source_json, dict) and c.status != "rejected"
+                    else {}
+                ),
+            )
+            for c in candidates
+        ],
     )
 
 
@@ -385,37 +532,23 @@ def list_merge_queue(
     )
     summary = MergeQueueSummary(**summarize_merge_queue(source_type, database_url=db_url))
 
-    # 批量加载当前页站点的候选规则，计算差异字段摘要
-    page_ids = [item["url_id"] for item in raw_items]
-    cands_by_url: dict[int, list[dict[str, Any]]] = {uid: [] for uid in page_ids}
-    if page_ids:
-        with get_session_factory(db_url)() as session:
-            for url_id, rules in session.execute(
-                select(ReaderSourceCandidate.url_id, ReaderSourceCandidate.source_json).where(
-                    ReaderSourceCandidate.source_type == source_type,
-                    ReaderSourceCandidate.url_id.in_(page_ids),
-                    ReaderSourceCandidate.status != "rejected",
-                )
-            ).all():
-                if isinstance(rules, dict):
-                    cands_by_url.setdefault(int(url_id), []).append(rules)
+    # 在数据库侧按页聚合差异字段摘要（避免把整页数 MB source_json 拖过网络）
+    page_ids = [int(item["url_id"]) for item in raw_items]
+    diffs_by_url, fallback_urls = compute_merge_queue_diffs(
+        source_type, page_ids, database_url=db_url
+    )
 
     out_items: list[MergeQueueItemOut] = []
     for item in raw_items:
         url_id = int(item["url_id"])
         pref: ReaderSourcePref | None = item["pref"]
-        rules_list = cands_by_url.get(url_id, [])
-        sample_rules = (
-            pref.source_json
-            if (pref and isinstance(pref.source_json, dict))
-            else (rules_list[0] if rules_list else None)
-        )
+        src_url = str(item.get("source_url") or "") or fallback_urls.get(url_id, "")
         out_items.append(
             MergeQueueItemOut(
                 source_type=source_type,
                 url_id=url_id,
                 name=(pref.name if pref else "") or f"源 {url_id}",
-                domain=_domain(sample_rules, source_type),
+                domain=_domain_from_url(src_url),
                 enabled=bool(pref.enabled) if pref else False,
                 manual_locked=bool(pref.manual_locked) if pref else False,
                 last_ok_at=_iso(pref.last_ok_at) if pref else "",
@@ -424,7 +557,7 @@ def list_merge_queue(
                 candidate_count=int(item["candidate_count"]),
                 pending_count=int(item["pending_count"]),
                 probed_ok_count=int(item["probed_ok_count"]),
-                diff_fields=compute_candidate_diff(rules_list, source_type=source_type),
+                diff_fields=diffs_by_url.get(url_id, []),
                 latest_at=_iso(item["latest_at"]),
             )
         )
@@ -623,9 +756,35 @@ def get_auto_merge_progress(
 
 
 @router.get("/{source_type}/{url_id}", response_model=MergeSiteDetailOut)
-def get_merge_site(source_type: str, url_id: int) -> MergeSiteDetailOut:
+def get_merge_site(
+    source_type: str,
+    url_id: int,
+    include_rules: bool = Query(True),
+) -> MergeSiteDetailOut:
     _validate_source_type(source_type)
-    return _load_site_detail(source_type, url_id)
+    return _load_site_detail(source_type, url_id, include_rules=include_rules)
+
+
+@router.get("/candidates/{candidate_id}/rules", response_model=CandidateRulesOut)
+def get_merge_candidate_rules(candidate_id: int) -> CandidateRulesOut:
+    """按需懒加载单条候选版本的完整 JSON 规则，避免打开对比工作台时一次拖全站数 MB JSON。"""
+    db_url = _database_url("book")
+    row = get_source_candidate(candidate_id, database_url=db_url)
+    if row is None:
+        raise HTTPException(status_code=404, detail="候选版本不存在")
+    rules = row.source_json if isinstance(row.source_json, dict) else {}
+    explore_key = "exploreUrl" if row.source_type == "book" else "sortUrl"
+    return CandidateRulesOut(
+        id=int(row.id),
+        source_type=row.source_type,
+        url_id=int(row.url_id),
+        semantic_md5=row.semantic_md5,
+        rules=rules,
+        rules_bytes=len(
+            json.dumps(rules, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ),
+        explore_bytes=len(str(rules.get(explore_key) or "").encode("utf-8")),
+    )
 
 
 @router.post("/{source_type}/{url_id}/race", response_model=MergeRaceOut)
@@ -684,7 +843,10 @@ def race_merge_site(source_type: str, url_id: int, payload: MergeRaceIn) -> Merg
 
 @router.post("/{source_type}/{url_id}/promote", response_model=MergeSiteDetailOut)
 def promote_merge_candidate(
-    source_type: str, url_id: int, payload: MergePromoteIn
+    source_type: str,
+    url_id: int,
+    payload: MergePromoteIn,
+    include_rules: bool = Query(True),
 ) -> MergeSiteDetailOut:
     """将指定候选版本晋升为生效规则（自动保留原版本快照以便一键回滚）。"""
     _validate_source_type(source_type)
@@ -723,7 +885,7 @@ def promote_merge_candidate(
         database_url=db_url,
     )
     _service(source_type).registry.invalidate(url_id)
-    return _load_site_detail(source_type, url_id)
+    return _load_site_detail(source_type, url_id, include_rules=include_rules)
 
 
 @router.post("/{source_type}/{url_id}/safe-merge", response_model=SafeMergeOut)
