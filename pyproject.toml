@@ -1,6 +1,6 @@
 [project]
 name = "funread-api"
-version = "1.2.26"
+version = "1.2.27"
 description = "funread 采集源管理后端服务"
 readme = "README.md"
 requires-python = ">=3.12"
