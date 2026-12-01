@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from funread.legado.manage.publish import (
@@ -50,7 +50,7 @@ class PublishPreviewOut(BaseModel):
 class PublishSnapshotIn(BaseModel):
     force: bool = False
     cleanup_legacy: bool = False
-    max_items_per_part: int = Field(default=500, ge=20, le=2000)
+    max_items_per_part: int = Field(default=1000, ge=20, le=2000)
 
 
 class PublishTaskAccepted(BaseModel):
@@ -68,10 +68,15 @@ class PublishTaskProgress(BaseModel):
 
 
 @router.get("/preview", response_model=PublishPreviewOut)
-def get_publish_preview() -> PublishPreviewOut:
+def get_publish_preview(
+    max_items_per_part: int = Query(default=1000, ge=20, le=2000),
+) -> PublishPreviewOut:
     """预览当前 B 端源池待发布分桶数量、分片数与永久订阅源入口地址。"""
     db_url = get_reader_service().database_url
-    preview = preview_publish_snapshot(database_url=db_url)
+    preview = preview_publish_snapshot(
+        database_url=db_url,
+        max_items_per_part=max_items_per_part,
+    )
     return PublishPreviewOut(
         repo=preview.repo,
         branch=preview.branch,
