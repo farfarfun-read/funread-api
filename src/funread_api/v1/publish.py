@@ -51,6 +51,7 @@ class PublishSnapshotIn(BaseModel):
     force: bool = False
     cleanup_legacy: bool = False
     max_items_per_part: int = Field(default=1000, ge=20, le=2000)
+    exclude_failed: bool = True
 
 
 class PublishTaskAccepted(BaseModel):
@@ -70,12 +71,14 @@ class PublishTaskProgress(BaseModel):
 @router.get("/preview", response_model=PublishPreviewOut)
 def get_publish_preview(
     max_items_per_part: int = Query(default=1000, ge=20, le=2000),
+    exclude_failed: bool = Query(default=True),
 ) -> PublishPreviewOut:
     """预览当前 B 端源池待发布分桶数量、分片数与永久订阅源入口地址。"""
     db_url = get_reader_service().database_url
     preview = preview_publish_snapshot(
         database_url=db_url,
         max_items_per_part=max_items_per_part,
+        exclude_failed=exclude_failed,
     )
     return PublishPreviewOut(
         repo=preview.repo,
@@ -109,6 +112,7 @@ def _run_publish_snapshot(
     force: bool,
     cleanup_legacy: bool,
     max_items_per_part: int,
+    exclude_failed: bool = True,
 ) -> None:
     tracker = get_publish_task_tracker()
     try:
@@ -116,6 +120,7 @@ def _run_publish_snapshot(
         bundle = build_publish_snapshot(
             database_url=database_url,
             max_items_per_part=max_items_per_part,
+            exclude_failed=exclude_failed,
         )
         publisher = GitHubPublisher()
 
@@ -176,6 +181,7 @@ def start_publish_snapshot(
             payload.force,
             payload.cleanup_legacy,
             payload.max_items_per_part,
+            payload.exclude_failed,
         ),
         name=f"publish-snapshot-{task.task_id[:8]}",
         daemon=True,

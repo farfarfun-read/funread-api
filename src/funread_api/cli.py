@@ -706,6 +706,72 @@ def invite_revoke(code: Annotated[str, typer.Argument()]) -> None:
     _dispatch(lambda: _run_account_action(run))
 
 
+@app.command("patrol")
+def patrol_cmd(
+    mode: Annotated[
+        str,
+        typer.Option("--mode", help="巡检模式：pool(源池测活) / conflicts(冲突站赛马) / all"),
+    ] = "pool",
+    source_type: Annotated[
+        str,
+        typer.Option("--source-type", help="源类型：book / rss / all"),
+    ] = "book",
+    limit: Annotated[int, typer.Option("--limit", help="单轮最多处理的源或冲突站数量")] = 100,
+    workers: Annotated[int, typer.Option("--workers", help="并发线程数")] = 12,
+    keyword: Annotated[str, typer.Option("--keyword", help="书源探测关键词")] = "斗破",
+    include_tested: Annotated[
+        bool,
+        typer.Option("--include-tested", help="pool 模式下复巡最久未测源（默认仅测未测源）"),
+    ] = False,
+    disable_after: Annotated[
+        int | None,
+        typer.Option("--disable-after", help="连续失败达到 N 次且从未成功时自动停用"),
+    ] = None,
+    keep_failed: Annotated[
+        bool,
+        typer.Option("--keep-failed", help="conflicts 模式下保留失败候选（默认自动标记 rejected）"),
+    ] = False,
+    lock_winners: Annotated[
+        bool,
+        typer.Option("--lock-winners", help="conflicts 模式下晋升胜者后自动加锁"),
+    ] = False,
+) -> None:
+    """run independent concurrent source-pool patrol and conflict L1 racing"""
+    import json as _json
+    from dataclasses import asdict
+
+    from funread.legado.reader import patrol_conflict_sites, patrol_source_pool
+
+    types = ("book", "rss") if source_type == "all" else (source_type,)
+    summary: dict[str, dict] = {}
+    for st in types:
+        st_out: dict = {}
+        if mode in ("pool", "all"):
+            st_out["pool"] = asdict(
+                patrol_source_pool(
+                    st,
+                    limit=limit,
+                    workers=workers,
+                    untested_only=not include_tested,
+                    keyword=keyword,
+                    disable_after_failures=disable_after,
+                )
+            )
+        if mode in ("conflicts", "all"):
+            st_out["conflicts"] = asdict(
+                patrol_conflict_sites(
+                    st,
+                    limit=limit,
+                    workers=min(workers, 6),
+                    keyword=keyword,
+                    reject_failed=not keep_failed,
+                    lock_winners=lock_winners,
+                )
+            )
+        summary[st] = st_out
+    print(_json.dumps(summary, ensure_ascii=False, indent=2))
+
+
 def _warn_deprecated_env() -> None:
     """机器上还设着已废弃的 ``FUNREAD_*`` 时喊一声，并说清该改到哪个键。
 
