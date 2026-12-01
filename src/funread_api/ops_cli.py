@@ -84,7 +84,7 @@ def _render_stats_markdown(stats_data: dict[str, Any]) -> str:
     lines = [
         "### 📊 源池健康度总览",
         "",
-        "| 类型 | 总源数 | 启用 | 实测通过 | 实测失败 | 未测 | 人工锁定 | 冲突站点 | 待审候选 |",
+        "| 类型 | 总源数 | 启用 | 实测通过 | 最近失败(启用) | 连续失败 | 人工锁定 | 冲突站点 | 待审候选 |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for st, item in stats_data.items():
@@ -92,7 +92,7 @@ def _render_stats_markdown(stats_data: dict[str, Any]) -> str:
         merge = item["merge"]
         lines.append(
             f"| `{st}` | {pool['total']} | {pool['enabled']} | "
-            f"**{pool['tested_ok']}** | {pool['tested_failed']} | {pool['untested']} | "
+            f"**{pool['proven']}** | {pool['last_test_failed_enabled']} | {pool['failing']} | "
             f"{merge['locked_sites']} | {merge['conflict_sites']} | {merge['pending_candidates']} |"
         )
     return "\n".join(lines)
@@ -136,9 +136,10 @@ def register_ops_commands(
                 "pool": {
                     "total": int(pool_s.get("total", 0)),
                     "enabled": int(pool_s.get("enabled", 0)),
-                    "tested_ok": int(pool_s.get("tested_ok", 0)),
-                    "tested_failed": int(pool_s.get("tested_failed", 0)),
-                    "untested": int(pool_s.get("untested", 0)),
+                    "proven": int(pool_s.get("proven", 0)),
+                    "last_test_failed_enabled": int(pool_s.get("last_test_failed_enabled", 0)),
+                    "failing": int(pool_s.get("failing", 0)),
+                    "complete": int(pool_s.get("complete", 0)),
                     "has_explore": int(pool_s.get("has_explore", 0)),
                 },
                 "merge": {
