@@ -246,10 +246,20 @@ def get_async_engine(database_url: Optional[str] = None) -> AsyncEngine:
     engine = _ASYNC_ENGINES.get(resolved)
     if engine is None:
         sqlite = is_sqlite_url(resolved)
+        pool_kwargs = (
+            {"poolclass": NullPool}
+            if sqlite
+            else {
+                "pool_pre_ping": True,
+                "pool_recycle": 1800,
+                "pool_size": 10,
+                "max_overflow": 20,
+            }
+        )
         engine = create_async_engine(
             to_async_url(resolved),
             future=True,
-            **({"poolclass": NullPool} if sqlite else {}),
+            **pool_kwargs,
         )
         if sqlite:
             sa.event.listen(engine.sync_engine, "connect", _tune_sqlite)

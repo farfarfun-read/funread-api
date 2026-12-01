@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import defer
 
 from funread.legado.engine import load_source
 from funread.legado.manage.source.storage import SourceDetailRecord, compute_url_md5
@@ -321,9 +322,17 @@ def patch_pool_source(
             detail="source_type 只能是 book 或 rss",
         )
 
-    session_factory = get_session_factory(_database_url(source_type))
+    db_url = _database_url(source_type)
+    session_factory = get_session_factory(db_url)
     with session_factory() as session:
-        row = session.get(ReaderSourcePref, (source_type, int(url_id)))
+        row = session.execute(
+            select(ReaderSourcePref)
+            .options(defer(ReaderSourcePref.source_json))
+            .where(
+                ReaderSourcePref.source_type == source_type,
+                ReaderSourcePref.url_id == int(url_id),
+            )
+        ).scalar_one_or_none()
         if row is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="池子里没有这个源")
         if payload.enabled is not None:
@@ -335,9 +344,8 @@ def patch_pool_source(
             row.fail_count = 0
             row.last_error = None
         session.commit()
-        session.refresh(row)
-        urls = _source_urls(source_type, [int(url_id)], _database_url(source_type))
-        return _to_out(row, urls.get(int(url_id), ""))
+    urls = _source_urls(source_type, [int(url_id)], db_url)
+    return _to_out(row, urls.get(int(url_id), ""))
 
 
 def _source_rules_out(row: ReaderSourcePref, index_key: str) -> PoolRulesOut:

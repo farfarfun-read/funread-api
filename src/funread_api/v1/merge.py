@@ -723,8 +723,15 @@ def _run_auto_merge(
     try:
         for url_id in url_ids:
             with get_session_factory(database_url)() as session:
-                pref = session.get(ReaderSourcePref, (source_type, int(url_id)))
-            if pref is not None and pref.manual_locked:
+                is_locked = bool(
+                    session.scalar(
+                        select(ReaderSourcePref.manual_locked).where(
+                            ReaderSourcePref.source_type == source_type,
+                            ReaderSourcePref.url_id == int(url_id),
+                        )
+                    )
+                )
+            if is_locked:
                 skipped_locked += 1
                 done += 1
                 tracker.progress(task_id, done=done, failed=failed, detail=_summary())
@@ -1420,15 +1427,20 @@ def lock_merge_site(source_type: str, url_id: int, payload: MergeLockIn) -> Merg
 def reject_merge_candidate(candidate_id: int) -> CandidateOut:
     """将无用/残缺候选标记为已忽略，移出待合并冲突队列。"""
     db_url = _database_url("book")
-    existing = get_source_candidate(candidate_id, database_url=db_url)
-    if existing is None:
+    with get_session_factory(db_url)() as session:
+        existing_status = session.scalar(
+            select(ReaderSourceCandidate.status).where(
+                ReaderSourceCandidate.id == int(candidate_id)
+            )
+        )
+    if existing_status is None:
         raise HTTPException(status_code=404, detail="候选版本不存在")
-    if existing.status == "promoted":
+    if existing_status == "promoted":
         raise HTTPException(status_code=409, detail="不能忽略当前正在生效的版本")
     updated = set_candidate_status(candidate_id, "rejected", database_url=db_url)
     if updated is None:
         raise HTTPException(status_code=404, detail="候选版本不存在")
-    return _candidate_to_out(updated, active_md5="")
+    return _candidate_to_out(updated, active_md5="", include_rules=False)
 
 
 __all__ = ["router"]

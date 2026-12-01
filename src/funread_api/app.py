@@ -87,6 +87,23 @@ def create_app() -> FastAPI:
     def healthz() -> dict:
         return {"status": "ok"}
 
+    @app.get("/readyz", tags=["ops"])
+    def readyz() -> dict:
+        from fastapi import HTTPException, status
+        from sqlalchemy import text
+
+        from funread.legado.reader.storage import get_session_factory
+
+        try:
+            with get_session_factory()() as session:
+                session.execute(text("SELECT 1"))
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"database not ready: {exc}",
+            ) from exc
+        return {"status": "ready"}
+
     return app
 
 
