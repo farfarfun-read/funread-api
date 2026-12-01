@@ -1,0 +1,111 @@
+name: ops-publish
+
+on:
+  schedule:
+    # 每天北京时间 05:00（UTC 21:00）增量发布静态分片快照到 farfarfun-read/funread-cache
+    - cron: "0 21 * * *"
+  workflow_dispatch:
+    inputs:
+      max_items_per_part:
+        description: "单片最大条数（20~2000，默认 1000 且单片 < 5MB）"
+        required: false
+        default: "1000"
+        type: string
+      exclude_failed:
+        description: "剔除实测失败死源（人工锁定源保留）"
+        required: false
+        default: true
+        type: boolean
+      force:
+        description: "忽略 SHA256 增量对比，强制全量覆盖"
+        required: false
+        default: false
+        type: boolean
+      cleanup_legacy:
+        description: "同步清理远端历史旧目录（funread/）"
+        required: false
+        default: false
+        type: boolean
+      preview_only:
+        description: "仅预览分桶与分片统计，不推送到 GitHub"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ops-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: 安装依赖（含 publish extra）
+        run: |
+          uv sync --extra publish --python 3.12
+          uv pip install --no-deps "git+https://github.com/farfarfun-read/funread.git@master"
+
+      - name: 生成临时配置文件
+        env:
+          DB_URL: ${{ secrets.FUNREAD_DATABASE_URL }}
+          PUB_TOKEN: ${{ secrets.PUBLISH_GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+          db_url = os.environ.get("DB_URL", "").strip()
+          pub_token = os.environ.get("PUB_TOKEN", "").strip()
+          if not db_url:
+              print("error: 缺少 Actions Secret FUNREAD_DATABASE_URL", file=sys.stderr)
+              sys.exit(1)
+          lines = [
+              "[database]",
+              f"url = {json.dumps(db_url)}",
+              "",
+              "[publish]",
+          ]
+          if pub_token:
+              lines.append(f"github_token = {json.dumps(pub_token)}")
+          cfg = pathlib.Path(os.environ["RUNNER_TEMP"]) / "funread-ops.toml"
+          cfg.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          cfg.chmod(0o600)
+          PY
+
+      - name: 执行静态快照增量发布
+        run: |
+          CFG="$RUNNER_TEMP/funread-ops.toml"
+          ARGS=(
+            --max-items-per-part "${{ inputs.max_items_per_part || '1000' }}"
+            --config "$CFG"
+            --summary-md "$GITHUB_STEP_SUMMARY"
+          )
+          if [ "${{ inputs.exclude_failed }}" = "false" ]; then
+            ARGS+=(--include-failed)
+          else
+            ARGS+=(--exclude-failed)
+          fi
+          if [ "${{ inputs.force }}" = "true" ]; then
+            ARGS+=(--force)
+          fi
+          if [ "${{ inputs.cleanup_legacy }}" = "true" ]; then
+            ARGS+=(--cleanup-legacy)
+          fi
+          if [ "${{ inputs.preview_only }}" = "true" ]; then
+            ARGS+=(--preview-only)
+          fi
+
+          uv run --no-sync funread-api publish "${ARGS[@]}"
+          uv run --no-sync funread-api stats \
+            --source-type all \
+            --format markdown \
+            --config "$CFG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 清理临时配置
+        if: always()
+        run: rm -f "$RUNNER_TEMP/funread-ops.toml"

@@ -1,0 +1,106 @@
+name: ops-patrol-race
+
+on:
+  schedule:
+    # 每 6 小时（与测活错开 30 分钟）自动对冲突站跑 L1 并发赛马、晋升最快胜者并淘汰失败候选
+    - cron: "30 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      source_type:
+        description: "赛马源类型（book / rss / all）"
+        required: false
+        default: "book"
+        type: choice
+        options:
+          - book
+          - rss
+          - all
+      limit:
+        description: "本轮最多处理的冲突站数量"
+        required: false
+        default: "80"
+        type: string
+      workers:
+        description: "单站候选并发探测线程数"
+        required: false
+        default: "6"
+        type: string
+      keyword:
+        description: "书源探测关键词"
+        required: false
+        default: "斗破"
+        type: string
+      keep_failed:
+        description: "保留失败候选（默认自动标记为 rejected 移出冲突队列）"
+        required: false
+        default: false
+        type: boolean
+      lock_winners:
+        description: "胜出晋升后是否自动加人工锁"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ops-patrol-race
+  cancel-in-progress: false
+
+jobs:
+  patrol-race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: 安装依赖
+        run: |
+          uv sync --python 3.12
+          uv pip install --no-deps "git+https://github.com/farfarfun-read/funread.git@master"
+
+      - name: 生成临时配置文件
+        env:
+          DB_URL: ${{ secrets.FUNREAD_DATABASE_URL }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+          db_url = os.environ.get("DB_URL", "").strip()
+          if not db_url:
+              print("error: 缺少 Actions Secret FUNREAD_DATABASE_URL", file=sys.stderr)
+              sys.exit(1)
+          cfg = pathlib.Path(os.environ["RUNNER_TEMP"]) / "funread-ops.toml"
+          cfg.write_text(f"[database]\nurl = {json.dumps(db_url)}\n", encoding="utf-8")
+          cfg.chmod(0o600)
+          PY
+
+      - name: 执行冲突站 L1 赛马淘汰
+        run: |
+          CFG="$RUNNER_TEMP/funread-ops.toml"
+          ARGS=(
+            --mode conflicts
+            --source-type "${{ inputs.source_type || 'book' }}"
+            --limit "${{ inputs.limit || '80' }}"
+            --workers "${{ inputs.workers || '6' }}"
+            --keyword "${{ inputs.keyword || '斗破' }}"
+            --config "$CFG"
+            --summary-md "$GITHUB_STEP_SUMMARY"
+          )
+          if [ "${{ inputs.keep_failed }}" = "true" ]; then
+            ARGS+=(--keep-failed)
+          fi
+          if [ "${{ inputs.lock_winners }}" = "true" ]; then
+            ARGS+=(--lock-winners)
+          fi
+
+          uv run --no-sync funread-api patrol "${ARGS[@]}"
+          uv run --no-sync funread-api stats \
+            --source-type all \
+            --format markdown \
+            --config "$CFG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 清理临时配置
+        if: always()
+        run: rm -f "$RUNNER_TEMP/funread-ops.toml"

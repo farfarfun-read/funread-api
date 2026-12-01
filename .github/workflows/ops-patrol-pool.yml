@@ -1,0 +1,107 @@
+name: ops-patrol-pool
+
+on:
+  schedule:
+    # 每 6 小时自动并发测活一批未测/最久未测源，持续扩容精选实测池并清理死源
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      source_type:
+        description: "巡检源类型（book / rss / all）"
+        required: false
+        default: "book"
+        type: choice
+        options:
+          - book
+          - rss
+          - all
+      limit:
+        description: "本轮最多测活源数量"
+        required: false
+        default: "300"
+        type: string
+      workers:
+        description: "并发探测线程数"
+        required: false
+        default: "16"
+        type: string
+      keyword:
+        description: "书源探测关键词"
+        required: false
+        default: "斗破"
+        type: string
+      include_tested:
+        description: "是否连同最久未复测的已测源一起复巡（默认仅测未测源）"
+        required: false
+        default: false
+        type: boolean
+      disable_after:
+        description: "连续失败达到 N 次且从未成功时自动停用（0 表示不自动停用）"
+        required: false
+        default: "3"
+        type: string
+
+concurrency:
+  group: ops-patrol-pool
+  cancel-in-progress: false
+
+jobs:
+  patrol-pool:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: 安装依赖
+        run: |
+          uv sync --python 3.12
+          uv pip install --no-deps "git+https://github.com/farfarfun-read/funread.git@master"
+
+      - name: 生成临时配置文件
+        env:
+          DB_URL: ${{ secrets.FUNREAD_DATABASE_URL }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+          db_url = os.environ.get("DB_URL", "").strip()
+          if not db_url:
+              print("error: 缺少 Actions Secret FUNREAD_DATABASE_URL", file=sys.stderr)
+              sys.exit(1)
+          cfg = pathlib.Path(os.environ["RUNNER_TEMP"]) / "funread-ops.toml"
+          cfg.write_text(f"[database]\nurl = {json.dumps(db_url)}\n", encoding="utf-8")
+          cfg.chmod(0o600)
+          PY
+
+      - name: 执行并发测活巡检
+        run: |
+          CFG="$RUNNER_TEMP/funread-ops.toml"
+          ARGS=(
+            --mode pool
+            --source-type "${{ inputs.source_type || 'book' }}"
+            --limit "${{ inputs.limit || '300' }}"
+            --workers "${{ inputs.workers || '16' }}"
+            --keyword "${{ inputs.keyword || '斗破' }}"
+            --config "$CFG"
+            --summary-md "$GITHUB_STEP_SUMMARY"
+          )
+          if [ "${{ inputs.include_tested }}" = "true" ]; then
+            ARGS+=(--include-tested)
+          fi
+          DISABLE_AFTER="${{ inputs.disable_after || '3' }}"
+          if [ "$DISABLE_AFTER" != "0" ] && [ -n "$DISABLE_AFTER" ]; then
+            ARGS+=(--disable-after "$DISABLE_AFTER")
+          fi
+
+          uv run --no-sync funread-api patrol "${ARGS[@]}"
+          uv run --no-sync funread-api stats \
+            --source-type all \
+            --format markdown \
+            --config "$CFG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 清理临时配置
+        if: always()
+        run: rm -f "$RUNNER_TEMP/funread-ops.toml"

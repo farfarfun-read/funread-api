@@ -1,0 +1,104 @@
+name: ops-collect
+
+on:
+  schedule:
+    # 每天北京时间 02:00（UTC 18:00）自动采集已启用的采集源（入库自动主源收敛）
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+    inputs:
+      source_type:
+        description: "采集源类型（book / rss / all）"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - book
+          - rss
+      incremental_mode:
+        description: "{id} 增量源模式（incremental / history / both）"
+        required: false
+        default: "incremental"
+        type: choice
+        options:
+          - incremental
+          - history
+          - both
+      max_new_ids:
+        description: "单源增量追新最多探测的新 ID 数"
+        required: false
+        default: "200"
+        type: string
+      history_limit:
+        description: "单源历史回刷最多探测的 ID 数"
+        required: false
+        default: "50"
+        type: string
+      run_consolidate:
+        description: "采集后是否顺手补跑一轮冲突站主源收敛"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ops-collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: 安装依赖
+        run: |
+          uv sync --python 3.12
+          uv pip install --no-deps "git+https://github.com/farfarfun-read/funread.git@master"
+
+      - name: 生成临时配置文件
+        env:
+          DB_URL: ${{ secrets.FUNREAD_DATABASE_URL }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+          db_url = os.environ.get("DB_URL", "").strip()
+          if not db_url:
+              print("error: 缺少 Actions Secret FUNREAD_DATABASE_URL", file=sys.stderr)
+              sys.exit(1)
+          cfg = pathlib.Path(os.environ["RUNNER_TEMP"]) / "funread-ops.toml"
+          cfg.write_text(f"[database]\nurl = {json.dumps(db_url)}\n", encoding="utf-8")
+          cfg.chmod(0o600)
+          PY
+
+      - name: 执行定时采集
+        run: |
+          CFG="$RUNNER_TEMP/funread-ops.toml"
+          uv run --no-sync funread-api collect \
+            --source-type "${{ inputs.source_type || 'all' }}" \
+            --mode "${{ inputs.incremental_mode || 'incremental' }}" \
+            --max-new-ids "${{ inputs.max_new_ids || '200' }}" \
+            --history-limit "${{ inputs.history_limit || '50' }}" \
+            --config "$CFG" \
+            --summary-md "$GITHUB_STEP_SUMMARY"
+
+          if [ "${{ inputs.run_consolidate }}" = "true" ]; then
+            uv run --no-sync funread-api consolidate \
+              --source-type "${{ inputs.source_type || 'all' }}" \
+              --limit 300 \
+              --config "$CFG" \
+              --summary-md "$GITHUB_STEP_SUMMARY"
+          fi
+
+          uv run --no-sync funread-api stats \
+            --source-type all \
+            --format markdown \
+            --config "$CFG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 清理临时配置
+        if: always()
+        run: rm -f "$RUNNER_TEMP/funread-ops.toml"
