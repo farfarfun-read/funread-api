@@ -61,12 +61,13 @@ def test_merge_queue_detail_race_safe_merge_lock_and_reject(monkeypatch):
     url_id = item["url_id"]
     assert item["candidate_count"] == 2
     assert "searchUrl" in item["diff_fields"]
-    assert "exploreUrl" in item["diff_fields"]
 
-    # 3. 站点详情返回全部候选与差异字段
+    # 3. 站点详情返回全部候选与差异字段（共享发现页已在入库自动收敛上提至主源）
     detail = client.get(f"/api/v1/merge/book/{url_id}")
     assert detail.status_code == 200
     detail_data = detail.json()
+    assert detail_data["master"] is not None
+    assert "exploreUrl" in detail_data["master"]["consolidated_fields"]
     assert len(detail_data["candidates"]) == 2
     v1_cand = next(
         c for c in detail_data["candidates"] if c["rules"]["searchUrl"] == "/search?q={{key}}"
@@ -147,8 +148,8 @@ def test_merge_queue_detail_race_safe_merge_lock_and_reject(monkeypatch):
     merged_out = ok_merge.json()
     assert merged_out["ok"] is True
     assert merged_out["promoted"] is True
-    assert "exploreUrl+ruleExplore" in merged_out["filled_fields"]
-    assert "ruleSearch.coverUrl" in merged_out["filled_fields"]
+    assert "exploreUrl" in merged_out["merged_rules"]
+    assert merged_out["merged_rules"]["ruleSearch"]["coverUrl"] == "img.cover@src"
     assert merged_out["merged_rules"]["searchUrl"] == "/search?q={{key}}"
 
     # 7. 验证锁定状态生效，并支持忽略无用候选 + 回滚晋升
@@ -335,16 +336,15 @@ def test_auto_merge_background_batch_convergence(monkeypatch):
     assert progress["total"] == 2
     assert progress["done"] == 2
     assert progress["failed"] == 0
-    assert "L2 补全 1" in progress["detail"]
+    assert "L1 晋升 1" in progress["detail"]
     assert "跳过锁定 1" in progress["detail"]
 
-    # 站点 1 的失败候选应已被自动忽略，仅留生效版本（已移出冲突队列或待合并数为 0）
+    # 站点 1 的失败候选应已被自动忽略，仅留生效版本且已自动带主源发现页
     site1_detail = client.get(f"/api/v1/merge/book/{site1_id}").json()
     rejected = [c for c in site1_detail["candidates"] if c["status"] == "rejected"]
     assert len(rejected) >= 1
     active = next(c for c in site1_detail["candidates"] if c["is_active"])
-    assert active["origin_label"] == "auto:L2"
-    assert active["rules"].get("exploreUrl") == "玄幻::/xuanhuan"
+    assert "/xuanhuan" in str(active["rules"].get("exploreUrl") or "")
 
     # 站点 2 保持锁定未被动过
     site2_detail = client.get(f"/api/v1/merge/book/{site2_id}").json()
@@ -370,7 +370,8 @@ def test_merge_lightweight_detail_and_lazy_candidate_rules():
     assert light.status_code == 200
     body = light.json()
     assert "searchUrl" in body["diff_fields"]
-    assert "exploreUrl" in body["diff_fields"]
+    assert body["master"] is not None
+    assert "exploreUrl" in body["master"]["consolidated_fields"]
     assert len(body["candidates"]) == 2
     for cand in body["candidates"]:
         assert cand["rules"] == {}
