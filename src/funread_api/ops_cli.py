@@ -260,40 +260,53 @@ def register_ops_commands(
                         on_batch=_on_batch,
                     )
                     now = utcnow()
+                    remaining_items = max(0, inc_res.total_items - persisted)
+                    first_err = (
+                        inc_res.sample_errors[0] if inc_res.sample_errors else "未知网络或源站异常"
+                    )
                     with session_factory() as s:
                         db_rec = s.get(SourceListRecord, rec_id)
                         if db_rec is not None:
-                            db_rec.increment_stop = inc_res.increment_stop
-                            db_rec.increment_cursor = inc_res.increment_cursor
+                            db_rec.increment_stop = inc_res.new_stop
+                            db_rec.increment_cursor = inc_res.new_cursor
                             db_rec.last_queried_at = now
-                            if inc_res.succeeded_ids > 0 or inc_res.failed_ids == 0:
+                            if remaining_items > 0:
+                                db_rec.source_count = max(0, db_rec.source_count) + remaining_items
+                            if inc_res.aborted_by_errors:
+                                db_rec.consecutive_failures += 1
+                                db_rec.last_error = (
+                                    f"连续请求异常中止（共 {inc_res.total_errors} 次）：{first_err}"
+                                )[:2048]
+                            elif inc_res.total_errors > 0:
+                                db_rec.last_success_at = now
+                                db_rec.consecutive_failures = 0
+                                db_rec.last_error = (
+                                    f"本次采集有 {inc_res.total_errors} 次请求异常（游标已保护）："
+                                    f"{first_err}"
+                                )[:2048]
+                            else:
+                                db_rec.last_success_at = now
                                 db_rec.consecutive_failures = 0
                                 db_rec.last_error = None
-                                if inc_res.succeeded_ids > 0:
-                                    db_rec.last_success_at = now
-                            else:
-                                db_rec.consecutive_failures += 1
-                                first_err = (
-                                    inc_res.sample_errors[0]
-                                    if inc_res.sample_errors
-                                    else "增量采集失败"
-                                )
-                                db_rec.last_error = first_err[:2048]
                             s.commit()
-                    item_ok = inc_res.succeeded_ids > 0 or inc_res.failed_ids == 0
+                    item_ok = not inc_res.aborted_by_errors
                     if item_ok:
                         ok_count += 1
                     else:
                         fail_count += 1
-                    total_items += persisted
+                    final_items = max(persisted, inc_res.total_items)
+                    total_items += final_items
                     results.append(
                         {
                             "source_id": rec_id,
                             "source_type": st,
                             "incremental": True,
                             "ok": item_ok,
-                            "items": persisted,
-                            "probed_ids": inc_res.probed_ids,
+                            "items": final_items,
+                            "probed_ids": inc_res.new_probed + inc_res.history_probed,
+                            "hits": inc_res.total_hits,
+                            "errors": inc_res.total_errors,
+                            "new_stop": inc_res.new_stop,
                             "elapsed_s": round(time.monotonic() - item_t0, 2),
                         }
                     )

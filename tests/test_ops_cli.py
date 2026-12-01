@@ -7,6 +7,7 @@ from pathlib import Path
 
 from funread.base import config as shared_config
 from funread.legado.manage.source.storage import (
+    IncrementalCollectResult,
     SourceListRecord,
 )
 from funread.legado.manage.source.storage import (
@@ -180,3 +181,50 @@ def test_ops_cli_stats_collect_consolidate_patrol_and_publish_preview(
     assert "主源字段收敛汇总" in md_text
     assert "并发巡检 / 赛马汇总" in md_text
     assert "发布中心预览" in md_text
+
+
+def test_ops_cli_collect_incremental_source(tmp_path: Path, monkeypatch, capsys):
+    shared_config.clear_overrides()
+    cfg, db_url = _write_config(tmp_path)
+
+    with get_source_session_factory(db_url)() as session:
+        session.add(
+            SourceListRecord(
+                url="https://feed.example.com/item/{id}.json",
+                source_type="book",
+                enabled=True,
+                source_count=0,
+                increment_start=1,
+                increment_stop=10,
+                increment_cursor=10,
+            )
+        )
+        session.commit()
+
+    def _fake_inc(snapshot, *, on_batch=None, **_kwargs):
+        batch = [_sample_book("增量测试站")]
+        if on_batch is not None:
+            on_batch(batch, 12, 10)
+        return IncrementalCollectResult(
+            new_probed=2,
+            new_hits=1,
+            new_items=1,
+            history_probed=0,
+            history_hits=0,
+            history_items=0,
+            original_stop=10,
+            new_stop=12,
+            new_cursor=10,
+            history_done=False,
+        )
+
+    monkeypatch.setattr(ops_cli, "collect_incremental_source_list", _fake_inc)
+
+    rc = main(["collect", "--source-type", "book", "--config", str(cfg)])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] == 1
+    assert out["failed"] == 0
+    assert out["ingested_items"] == 1
+    assert out["results"][0]["new_stop"] == 12
+    assert out["results"][0]["probed_ids"] == 2
