@@ -12,7 +12,12 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from funread.legado.manage.source.storage import init_source_db
 from funread.legado.reader import init_reader_db
-from funread_api.accounts import init_auth_db, resolve_session_secret
+from funread_api.accounts import (
+    init_auth_db,
+    resolve_session_cookie_secure,
+    resolve_session_max_age,
+    resolve_session_secret,
+)
 from funread_api.security import SESSION_TTL, auth_enabled, resolve_cors_origins
 from funread_api.user_data import init_client_data_db
 from funread_api.v1 import api_router, sso
@@ -49,13 +54,18 @@ def create_app() -> FastAPI:
     #  reading session must survive a restart, and this service gets restarted
     #  by whoever is self-hosting it far more often than a cloud deployment.
     oidc_enabled = sso.configure(app)
+    session_cookie_secure = resolve_session_cookie_secure(default=oidc_enabled)
+    if oidc_enabled and not session_cookie_secure:
+        logger.warning(
+            "已启用 HTTPS OIDC 单点登录，但 session_cookie_secure=false；生产环境请设为 true"
+        )
     app.add_middleware(
         SessionMiddleware,
         secret_key=resolve_session_secret(),
-        max_age=SESSION_TTL,
+        max_age=resolve_session_max_age(default=SESSION_TTL),
         same_site="lax",
         #  Plain http on a LAN IP -- a secure cookie would never come back.
-        https_only=oidc_enabled,
+        https_only=session_cookie_secure,
     )
     #  跨站来源。Web 前端是同源反代 `/api`，用不着 CORS；需要它的是**套壳和
     #  原生客户端** —— 它们把页面打包在 app 里，请求用户自己的服务器属于跨站。
@@ -81,6 +91,8 @@ def create_app() -> FastAPI:
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        if request.url.path.startswith("/api/v1/auth/"):
+            response.headers.setdefault("Cache-Control", "no-store")
         return response
 
     @app.get("/healthz", tags=["ops"])

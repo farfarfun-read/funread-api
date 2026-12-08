@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
+import posixpath
+import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+import httpx
 import sqlalchemy as sa
 from authlib.integrations.base_client.errors import OAuthError
 from authlib.integrations.starlette_client import OAuth
@@ -22,6 +26,9 @@ from funread_api.accounts import ReaderUser
 from funread_api.security import SessionDep, session_store
 
 router = APIRouter(prefix="/auth/oidc", tags=["auth"])
+logger = logging.getLogger("funread_api")
+_MAX_NEXT_LENGTH = 512
+_DOT_SEGMENT_RE = re.compile(r"(?:^|/)\.{1,2}(?:/|$)")
 
 
 @dataclass(frozen=True)
@@ -37,7 +44,13 @@ class OidcConfig:
 def load_config() -> OidcConfig | None:
     keys = ("issuer", "client_id", "client_secret", "redirect_uri", "admin_subject")
     values = {
-        key: str(config.resolve_setting(f"oidc_{key}", candidates=(("oidc", key),)) or "").strip()
+        key: str(
+            config.resolve_setting(
+                f"oidc_{key}",
+                candidates=(("oidc", key), (None, f"oidc_{key}")),
+            )
+            or ""
+        ).strip()
         for key in keys
     }
     if not any(values.values()):
@@ -66,7 +79,9 @@ def load_config() -> OidcConfig | None:
     ):
         raise RuntimeError("[oidc] redirect_uri 必须是无查询参数的 HTTPS 地址")
     raw_timeout = config.resolve_setting(
-        "oidc_timeout_seconds", candidates=(("oidc", "timeout_seconds"),), fallback=120
+        "oidc_timeout_seconds",
+        candidates=(("oidc", "timeout_seconds"), (None, "oidc_timeout_seconds")),
+        fallback=120,
     )
     try:
         timeout = float(raw_timeout)
@@ -105,9 +120,25 @@ def configure(app: Starlette) -> bool:
 
 
 def _next_path(value: str) -> str:
-    if value in ("/web", "/admin") or value.startswith(("/web/", "/admin/")):
-        if not value.startswith("//") and "\\" not in value:
-            return value
+    if (
+        not value
+        or len(value) > _MAX_NEXT_LENGTH
+        or value.startswith("//")
+        or "\\" in value
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        return "/web"
+    parts = urlsplit(value)
+    if parts.scheme or parts.netloc:
+        return "/web"
+    raw_path = parts.path
+    if _DOT_SEGMENT_RE.search(raw_path) or "%2e" in raw_path.lower():
+        return "/web"
+    normalized = posixpath.normpath(raw_path)
+    if normalized == "/admin/login" or normalized.startswith("/admin/login/"):
+        return "/web"
+    if normalized in ("/web", "/admin") or normalized.startswith(("/web/", "/admin/")):
+        return value
     return "/web"
 
 
@@ -128,7 +159,11 @@ async def oidc_login(request: Request, next: str = "/web") -> RedirectResponse:
     if oidc is None:
         raise HTTPException(404, "未配置单点登录")
     request.session["sso_next"] = _next_path(next)
-    return await request.app.state.oidc_client.authorize_redirect(request, oidc.redirect_uri)
+    try:
+        return await request.app.state.oidc_client.authorize_redirect(request, oidc.redirect_uri)
+    except httpx.HTTPError as error:
+        logger.warning("OIDC authorize_redirect 失败：%s", error)
+        raise HTTPException(502, "单点登录服务暂不可用") from error
 
 
 @router.get("/callback")
@@ -140,6 +175,9 @@ async def oidc_callback(request: Request, session: SessionDep) -> RedirectRespon
         token = await request.app.state.oidc_client.authorize_access_token(request)
     except (OAuthError, JoseError) as error:
         raise HTTPException(400, "单点登录校验失败") from error
+    except httpx.HTTPError as error:
+        logger.warning("OIDC authorize_access_token 失败：%s", error)
+        raise HTTPException(502, "单点登录服务暂不可用") from error
     claims = token.get("userinfo")
     if (
         not token.get("id_token")
@@ -175,6 +213,8 @@ async def oidc_callback(request: Request, session: SessionDep) -> RedirectRespon
             if user is None:
                 raise
     if not user.is_active:
+        session_store.logout(request)
+        request.session.pop("sso_next", None)
         raise HTTPException(403, "账号已停用")
     if user.role != role:
         user.role = role

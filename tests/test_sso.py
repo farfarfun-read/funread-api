@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import sqlalchemy as sa
 from accounts_support import make_account
 from fastapi.responses import RedirectResponse
@@ -230,3 +231,88 @@ def test_incomplete_oidc_config_fails_closed():
         assert "必须全部配置" in str(error)
     else:
         raise AssertionError("partial OIDC config was accepted")
+
+
+def test_flat_funid_toml_config_is_supported(tmp_path):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        "\n".join(
+            [
+                'oidc_issuer = "https://id.farfarfun.com"',
+                'oidc_client_id = "funread"',
+                'oidc_client_secret = "top-secret"',
+                'oidc_redirect_uri = "https://read.farfarfun.com/api/v1/auth/oidc/callback"',
+                'oidc_admin_subject = "admin-uuid"',
+                "oidc_timeout_seconds = 90",
+                "session_max_age = 86400",
+                "session_cookie_secure = true",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    config.use_config_file(cfg)
+    loaded = load_config()
+    assert loaded is not None
+    assert loaded.issuer == "https://id.farfarfun.com"
+    assert loaded.client_id == "funread"
+    assert loaded.admin_subject == "admin-uuid"
+    assert loaded.timeout_seconds == 90.0
+
+
+def test_next_path_rejects_traversal_self_loop_and_control_chars():
+    for bad in (
+        "https://evil.example.com/",
+        "//evil.example.com/admin",
+        "/admin\\evil",
+        "/admin/../evil",
+        "/web/../admin",
+        "/admin/%2e%2e/secret",
+        "/admin/login",
+        "/admin/login?next=/admin/sources",
+        "/admin/sources\r\nSet-Cookie: a=1",
+        f"/admin/{'a' * 600}",
+        "/other",
+    ):
+        assert sso._next_path(bad) == "/web", f"should reject {bad!r}"
+
+    assert sso._next_path("/admin") == "/admin"
+    assert sso._next_path("/admin/sources?q=test") == "/admin/sources?q=test"
+    assert sso._next_path("/web/account") == "/web/account"
+
+
+def test_oidc_upstream_http_error_returns_502_and_auth_has_no_store():
+    _configure()
+    app = create_app()
+
+    class FailingOidcClient:
+        async def authorize_redirect(self, request, redirect_uri: str):
+            raise httpx.ConnectTimeout("casdoor unreachable")
+
+        async def authorize_access_token(self, request):
+            raise httpx.ConnectTimeout("casdoor unreachable")
+
+    app.state.oidc_client = FailingOidcClient()
+    with TestClient(app, base_url="https://read.example.com") as client:
+        cfg_res = client.get("/api/v1/auth/oidc/config")
+        assert cfg_res.status_code == 200
+        assert cfg_res.headers.get("cache-control") == "no-store"
+        assert client.get("/api/v1/auth/oidc/login").status_code == 502
+        assert client.get("/api/v1/auth/oidc/callback").status_code == 502
+
+
+def test_disabled_user_callback_clears_existing_session_cookie():
+    _configure()
+    app = create_app()
+    fake = FakeOidcClient()
+    app.state.oidc_client = fake
+    with TestClient(app, base_url="https://read.example.com") as client:
+        fake.claims = {"iss": "https://id.example.com", "sub": "reader-sub"}
+        assert client.get("/api/v1/auth/oidc/callback", follow_redirects=False).status_code == 303
+        assert client.get("/api/v1/auth/me").json()["authenticated"] is True
+
+        with _get_engine().begin() as connection:
+            connection.execute(sa.text("UPDATE reader_user SET is_active = 0"))
+        res = client.get("/api/v1/auth/oidc/callback", follow_redirects=False)
+        assert res.status_code == 403
+        assert "set-cookie" in res.headers
+        assert client.get("/api/v1/auth/me").json()["authenticated"] is False

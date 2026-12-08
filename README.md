@@ -73,6 +73,8 @@ admin_subject = "统一管理员 ID Token 的 sub"
 timeout_seconds = 120
 ```
 
+> 同时也兼容 [`funid`](https://github.com/farfarfun/funid) 模板中的顶层扁平键写法（`oidc_issuer`、`oidc_client_id`、`oidc_client_secret`、`oidc_redirect_uri`、`oidc_admin_subject`、`oidc_timeout_seconds`、`session_secret`、`session_max_age`、`session_cookie_secure`）。
+
 将域名和凭据替换为实际值，配置文件权限设为 `0600`，并通过 HTTPS 访问 Funread。
 启动时 API 自动给已有的 `reader_user` 表补充 OIDC 身份列和唯一索引；数据库应先备份。
 首次登录按 `(issuer, sub)` 新建独立的本地读者记录，书架、进度和订阅继续以本地

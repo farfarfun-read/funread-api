@@ -539,6 +539,34 @@ def resolve_session_secret() -> str:
     return secret
 
 
+def resolve_session_max_age(default: int = 30 * 24 * 3600) -> int:
+    """会话 Cookie 有效期（秒）：config.toml `[auth] session_max_age` / 顶层 `session_max_age`。"""
+    raw = config.resolve_setting(
+        "session_max_age",
+        candidates=(("auth", "session_max_age"), (None, "session_max_age")),
+        fallback=default,
+    )
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as error:
+        raise RuntimeError("session_max_age 必须是正整数") from error
+    if value <= 0:
+        raise RuntimeError("session_max_age 必须是正整数")
+    return value
+
+
+def resolve_session_cookie_secure(default: bool) -> bool:
+    """会话 Cookie 是否强制 HTTPS：config.toml `[auth] session_cookie_secure` / 顶层键。"""
+    return bool(
+        config.resolve_setting(
+            "session_cookie_secure",
+            candidates=(("auth", "session_cookie_secure"), (None, "session_cookie_secure")),
+            fallback=default,
+            coerce=config.as_bool,
+        )
+    )
+
+
 def registration_open() -> bool:
     """注册入口开不开。config.toml `[auth] register_open`，默认**开**。
 
@@ -578,6 +606,8 @@ __all__ = [
     "open_session",
     "registration_open",
     "reset_async_engines",
+    "resolve_session_cookie_secure",
+    "resolve_session_max_age",
     "resolve_session_secret",
     "to_async_url",
     "validate_credentials",
