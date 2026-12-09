@@ -56,7 +56,7 @@ cors_origins = ["https://read.example.com", "http://127.0.0.1:8080"]
 ## Casdoor 单点登录
 
 在 Casdoor 为 Funread 创建独立的 Application，**Redirect URLs** 精确填写
-`https://read.farfarfun.com/api/v1/auth/oidc/callback`。确认
+`https://funread.farfarfun.com/api/v1/auth/oidc/callback`。确认
 `https://id.farfarfun.com/.well-known/openid-configuration` 返回的 `issuer`，
 并记录 Application 的 Client ID、Client Secret 和统一管理员 ID Token 的 `sub`。
 不要把用户名、邮箱或显示名填进 `admin_subject`。
@@ -68,7 +68,7 @@ cors_origins = ["https://read.example.com", "http://127.0.0.1:8080"]
 issuer = "https://id.farfarfun.com"
 client_id = "Funread Application 的 Client ID"
 client_secret = "Funread Application 的 Client Secret"
-redirect_uri = "https://read.farfarfun.com/api/v1/auth/oidc/callback"
+redirect_uri = "https://funread.farfarfun.com/api/v1/auth/oidc/callback"
 admin_subject = "统一管理员 ID Token 的 sub"
 timeout_seconds = 120
 ```
