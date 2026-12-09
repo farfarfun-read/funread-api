@@ -36,6 +36,13 @@ from funread.legado.reader import (
     summarize_source_prefs,
 )
 from funread.legado.reader.registry import _rss_identity
+from funread.legado.reader.source_groups import (
+    PLATFORM_GROUPS,
+    backfill_source_groups,
+    platform_group_checks,
+    source_group_filter,
+    source_group_names,
+)
 from funread.legado.reader.storage import ReaderSourcePref, get_session_factory
 from funread_api.security import CurrentUser, require_reader_admin
 
@@ -80,6 +87,7 @@ class PoolSourceOut(BaseModel):
     manual_locked: bool = False
     source_url: str = ""
     domain: str = ""
+    groups: list[str] = Field(default_factory=list)
 
 
 class PoolPage(BaseModel):
@@ -188,11 +196,31 @@ def _database_url(source_type: str) -> str | None:
     return service.database_url
 
 
+def _page_items(rows, urls, source_type: str, database_url: str | None) -> list[PoolSourceOut]:
+    ids = [int(row.url_id) for row in rows]
+    with get_session_factory(database_url)() as session:
+        names = source_group_names(session, source_type, ids) if ids else {}
+    items = []
+    for row in rows:
+        item = _to_out(row, urls.get(row.url_id, ""))
+        item.groups = [
+            *names.get(row.url_id, ()),
+            *(
+                PLATFORM_GROUPS[source_type][key][0]
+                for key, matched in platform_group_checks(row, source_type).items()
+                if matched and item.source_url
+            ),
+        ]
+        items.append(item)
+    return items
+
+
 @router.get("", response_model=PoolPage)
 def list_pool(
     source_type: str = Query(default="book", pattern="^(book|rss)$"),
     q: str = Query(default="", max_length=64),
     state: str = Query(default="any", pattern="^(any|enabled|disabled|failing|untested)$"),
+    group: str | None = Query(default=None, max_length=24),
     sort: str = Query(
         default="rank",
         pattern="^(rank|(url_id|name|domain|source_url|verdict|proven|success_rate|last_test|last_error|weight|enabled)_(asc|desc))$",
@@ -206,6 +234,16 @@ def list_pool(
     仅在按 JSON 内的 `domain` / `source_url` 排序时回落按需提取 URL 排序。
     """
     database_url = _database_url(source_type)
+    backfill_source_groups(database_url)
+    group_filter = None
+    if group is not None:
+        if (
+            group != "ungrouped"
+            and group not in PLATFORM_GROUPS[source_type]
+            and not (group.isascii() and group.isdecimal() and len(group) <= 9)
+        ):
+            raise HTTPException(422, "无效的分组")
+        group_filter = source_group_filter(source_type, group)
     summary = summarize_source_prefs(source_type=source_type, database_url=database_url)
 
     if not sort.startswith(("domain_", "source_url_")):
@@ -217,10 +255,11 @@ def list_pool(
             limit=limit,
             offset=offset,
             database_url=database_url,
+            group_filter=group_filter,
         )
         urls = _source_urls(source_type, [int(row.url_id) for row in visible], database_url)
         return PoolPage(
-            items=[_to_out(row, urls.get(int(row.url_id), "")) for row in visible],
+            items=_page_items(visible, urls, source_type, database_url),
             total=total,
             limit=limit,
             offset=offset,
@@ -231,6 +270,7 @@ def list_pool(
         source_type=source_type,
         enabled_only=False,
         database_url=database_url,
+        group_filter=group_filter,
     )
     keyword = q.strip()
     if keyword:
@@ -258,7 +298,7 @@ def list_pool(
     visible = rows[offset : offset + limit]
 
     return PoolPage(
-        items=[_to_out(row, urls.get(int(row.url_id), "")) for row in visible],
+        items=_page_items(visible, urls, source_type, database_url),
         total=len(rows),
         limit=limit,
         offset=offset,

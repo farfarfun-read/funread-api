@@ -101,7 +101,7 @@ def test_source_directory_lists_only_runnable_sources(client):
 
     assert page["total"] == 1
     assert page["items"][0]["name"] == "归档订阅源"
-    assert page["items"][0]["group"] == "科技"
+    assert page["items"][0]["group"] == "科技与工具,FunRead·订阅"
     assert page["items"][0]["categories"] == ["头条", "科技"]
 
 
